@@ -282,17 +282,30 @@ class TestMCPInstaller < Minitest::Test
     store = Tesseract::Store.new(domains_root: vault_dir, cwd: @tmpdir)
 
     results = @installer.install_global_rules(store)
-    assert_equal 2, results.size
+    assert_equal 3, results.size
     assert results.all? { |r| r[:success] }
 
+    tesseract_rule = File.join(@tmpdir, '.tesseract_rule.md')
     gemini_rule = File.join(@tmpdir, '.gemini', 'config', 'GEMINI.md')
     claude_rule = File.join(@tmpdir, '.claude', 'CLAUDE.md')
     expected_source = File.realpath(File.join(vault_dir, '_global', 'rule.md'))
 
-    assert File.symlink?(gemini_rule)
-    assert File.symlink?(claude_rule)
-    assert_equal expected_source, File.realpath(gemini_rule)
-    assert_equal expected_source, File.realpath(claude_rule)
+    assert File.symlink?(tesseract_rule)
+    assert_equal expected_source, File.realpath(tesseract_rule)
+
+    refute File.symlink?(gemini_rule)
+    assert File.file?(gemini_rule)
+    assert_includes File.read(gemini_rule, encoding: 'UTF-8'), "@[tesseract_rule](#{tesseract_rule})"
+
+    refute File.symlink?(claude_rule)
+    assert File.file?(claude_rule)
+    assert_includes File.read(claude_rule, encoding: 'UTF-8'), '@~/.tesseract_rule.md'
+
+    # Ensure custom lines in GEMINI.md / CLAUDE.md are preserved on re-install
+    File.write(claude_rule, "# Custom Claude Settings\n\n@~/.tesseract_rule.md\n", encoding: 'UTF-8')
+    @installer.install_global_rules(store)
+    assert_includes File.read(claude_rule, encoding: 'UTF-8'), '# Custom Claude Settings'
+    assert_equal 1, File.read(claude_rule, encoding: 'UTF-8').scan('@~/.tesseract_rule.md').size
   end
 end
 

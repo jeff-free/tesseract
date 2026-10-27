@@ -86,7 +86,8 @@ module Tesseract
       results
     end
 
-    # Symlinks _global/rule.md into machine-level global AI rule files (~/.gemini/config/GEMINI.md and ~/.claude/CLAUDE.md)
+    # Symlinks _global/rule.md to ~/.tesseract_rule.md and configures native include directives
+    # in machine-level global AI rule files (~/.gemini/config/GEMINI.md and ~/.claude/CLAUDE.md)
     def install_global_rules(store)
       return [] unless store
 
@@ -96,19 +97,25 @@ module Tesseract
 
       results = []
 
+      # 0. Symlink _global/rule.md -> ~/.tesseract_rule.md
+      tesseract_rule_link = Pathname.new(File.expand_path('~/.tesseract_rule.md'))
+      results << link_global_rule_file(global_rule, tesseract_rule_link, 'Tesseract Global Rule (~/.tesseract_rule.md)')
+
       # 1. Google Antigravity / Gemini Global Rule (~/.gemini/config/GEMINI.md)
       if File.exist?(File.expand_path('~/.gemini'))
         gemini_root = Pathname.new(File.expand_path('~/.gemini/config'))
         FileUtils.mkdir_p(gemini_root)
         target = gemini_root.join('GEMINI.md')
-        results << link_global_rule_file(global_rule, target, 'Google Antigravity / Gemini')
+        include_line = "@[tesseract_rule](#{tesseract_rule_link})"
+        results << ensure_global_rule_include(target, include_line, 'Google Antigravity / Gemini')
       end
 
       # 2. Claude Code Global Rule (~/.claude/CLAUDE.md)
       claude_root = Pathname.new(File.expand_path('~/.claude'))
       if claude_root.exist?
         target = claude_root.join('CLAUDE.md')
-        results << link_global_rule_file(global_rule, target, 'Claude Code')
+        include_line = '@~/.tesseract_rule.md'
+        results << ensure_global_rule_include(target, include_line, 'Claude Code')
       end
 
       results
@@ -118,6 +125,29 @@ module Tesseract
       target_path.unlink if target_path.symlink? || target_path.file?
       File.symlink(source_file.to_s, target_path.to_s)
       { target: target_name, path: target_path.to_s, source: source_file.to_s, success: true }
+    rescue StandardError => e
+      { target: target_name, path: target_path.to_s, error: e.message, success: false }
+    end
+
+    def ensure_global_rule_include(target_path, include_line, target_name)
+      # Migrate away from legacy direct symlink without modifying the symlink target
+      target_path.unlink if target_path.symlink?
+
+      existing = target_path.file? ? target_path.read(encoding: 'UTF-8') : ''
+      pattern = /^@(?:~\/\.tesseract_rule\.md|\[tesseract_rule\]\([^\)]+\))\s*$/
+
+      updated = if existing.include?(include_line)
+                  existing
+                elsif existing.match?(pattern)
+                  existing.sub(pattern, include_line)
+                elsif existing.strip.empty?
+                  "#{include_line}\n"
+                else
+                  "#{existing.rstrip}\n\n#{include_line}\n"
+                end
+
+      target_path.write(updated, encoding: 'UTF-8') unless target_path.file? && existing == updated
+      { target: target_name, path: target_path.to_s, include: include_line, success: true }
     rescue StandardError => e
       { target: target_name, path: target_path.to_s, error: e.message, success: false }
     end
