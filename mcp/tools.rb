@@ -124,14 +124,14 @@ module Tesseract
       },
       {
         name: 'tesseract_sync_project_rules',
-        description: 'Synchronize project-level AI config files (AGENTS.md, CLAUDE.md, and optional GEMINI.md, .cursorrules, .windsurfrules) with safe pointer to tesseract/rule.md.',
+        description: 'Synchronize project-level AI config files (default: consolidates to universal AGENTS.md, migrating custom rules from legacy CLAUDE.md, GEMINI.md, .cursorrules, .windsurfrules) with safe pointer to tesseract/rule.md.',
         inputSchema: {
           type: 'object',
           properties: {
             targets: {
               type: 'array',
               items: { type: 'string' },
-              description: 'AI targets to sync: "agents", "claude", "gemini", "cursor", "windsurf", or "all" (defaults to universal AGENTS.md + CLAUDE.md, while cleaning up redundant legacy pointer-only files). Defaults to ["all"].'
+              description: 'AI targets to sync: "agents", "claude", "gemini", "cursor", "windsurf", or "all" (defaults to consolidating into universal AGENTS.md and removing legacy tool-specific files). Defaults to ["all"].'
             },
             project_path: {
               type: 'string',
@@ -305,18 +305,38 @@ module Tesseract
           end
         end
 
-        # 2. Update content if provided
-        if content && !content.strip.empty?
+        # 2. Update content (or load existing topic when only backlinks are supplied)
+        target_content = content
+        if (target_content.nil? || target_content.strip.empty?) && backlinks.any?
+          existing = store.read_topic(domain: domain, topic: topic)
+          if existing[:found]
+            target_content = existing[:content]
+          else
+            reports << "⚠ Skipped backlinks: topic [[#{topic}]] does not exist yet and no content was provided."
+          end
+        end
+
+        if target_content && !target_content.strip.empty?
           if backlinks.any?
-            missing_links = backlinks.reject { |link| content.include?(link) }
+            missing_links = backlinks.reject { |link| target_content.include?(link) }
             if missing_links.any?
-              content = "#{content.rstrip}\n\n## 維度關聯 (Hyperfold Backlinks)\n#{missing_links.map { |l| "- #{l}" }.join("\n")}\n"
+              backlinks_header = '## 維度關聯 (Hyperfold Backlinks)'
+              links_lines = missing_links.map { |link| "- #{link}" }.join("\n")
+              target_content = if target_content.include?(backlinks_header)
+                                 target_content.sub(/(#{Regexp.escape(backlinks_header)}.*?)(\n## |\z)/m) do
+                                   prefix = Regexp.last_match(1).rstrip
+                                   suffix = Regexp.last_match(2)
+                                   "#{prefix}\n#{links_lines}\n#{suffix}"
+                                 end
+                               else
+                                 "#{target_content.rstrip}\n\n#{backlinks_header}\n#{links_lines}\n"
+                               end
             end
           end
 
           save_res = store.save_topic(
             topic: topic,
-            content: content,
+            content: target_content,
             domain: domain,
             summary: summary,
             tags: tags

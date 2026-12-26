@@ -93,15 +93,22 @@ tesseract init
 ```
 
 **`tesseract init` 會自動完成：**
-1. **建立雲端知識庫**：在 iCloud Drive 建立 `Tesseract/` 知識庫、`_global/index.md`、`rule.md` 與 `_global/skills/`。
-2. **派發雲端 AI Skills**（如 `tesseract-hyperfold`）：
-   - **Google Antigravity / Gemini CLI**：軟連結至 `~/.gemini/config/skills/tesseract-hyperfold`
-   - **Claude Code CLI**：軟連結至 `~/.claude/skills/tesseract-hyperfold`
-3. **自動配置本機 AI Agent MCP 服務**：
-   - **Google Antigravity / Gemini CLI**（寫入 `mcp_config.json`）
-   - **Claude Code CLI**（寫入 `~/.claude.json`）
-   - **Claude Desktop**（寫入 `claude_desktop_config.json`）
-   - **Cursor**（寫入 `~/.cursor/mcp.json`）
+1. 建立雲端知識庫：在 iCloud Drive 建立 `Tesseract/` 知識庫、`_global/index.md`、`rule.md` 與 `_global/skills/`。
+2. 連結全域規則（跨工具原生 `@include`）：
+   - 建立 `~/.tesseract_rule.md` 軟連結指向 `_global/rule.md`
+   - Google Antigravity：在 `~/.gemini/config/GEMINI.md` 插入 `@[tesseract_rule](/Users/<you>/.tesseract_rule.md)`
+   - Gemini CLI（偵測到時）：在 `~/.gemini/GEMINI.md` 插入 `@~/.tesseract_rule.md`
+   - Claude Code：在 `~/.claude/CLAUDE.md` 插入 `@~/.tesseract_rule.md`
+3. 派發雲端 AI Skills（如 `tesseract-hyperfold`）：
+   - Google Antigravity：軟連結至 `~/.gemini/config/skills/<skill-name>`
+   - Gemini CLI（偵測到時）：軟連結至 `~/.gemini/skills/<skill-name>`
+   - Claude Code CLI：軟連結至 `~/.claude/skills/<skill-name>`
+4. 自動配置本機 AI Agent MCP 服務：
+   - Google Antigravity（寫入 `~/.gemini/config/mcp_config.json`）
+   - Gemini CLI（寫入 `~/.gemini/settings.json`，並自動加入 `contextFileName: ["GEMINI.md", "AGENTS.md"]`）
+   - Claude Code CLI（寫入 `~/.claude.json`）
+   - Claude Desktop（寫入 `claude_desktop_config.json`）
+   - Cursor（寫入 `~/.cursor/mcp.json`）
 
 ---
 
@@ -210,11 +217,12 @@ iCloud Drive/Tesseract/
 
 - **單一來源，多端同步**：技能檔案位於 iCloud Vault，在 Obsidian 內亦可直接手動修訂。
 - **主流模型無縫相容**：
-  - **Google Antigravity / Gemini CLI**：透過 `~/.gemini/config/skills/tesseract-hyperfold` 軟連結即時取用。
-  - **Claude Code CLI**：透過 `~/.claude/skills/tesseract-hyperfold` 軟連結即時取用。
-  - **Cursor / Windsurf**：透過 `tesseract sync-rules` 非破壞性注入指針遵行規範。
+  - Google Antigravity：透過 `~/.gemini/config/skills/<skill-name>` 軟連結即時取用。
+  - Gemini CLI：透過 `~/.gemini/skills/<skill-name>` 軟連結即時取用。
+  - Claude Code CLI：透過 `~/.claude/skills/<skill-name>` 軟連結即時取用。
+  - Cursor / Windsurf：透過 `tesseract sync-rules` 非破壞性注入指針遵行規範。
 - **新增自訂技能**：
-  只要在 `_global/skills/<skill_name>/SKILL.md` 建立技能，執行 `tesseract config mcp install` 後即自動發布至所有本地 AI 工具。
+  只要在 `_global/skills/<skill_name>/SKILL.md` 建立技能，執行 `tesseract upgrade`（或 `tesseract config mcp install`）後即自動發布至所有本地 AI 工具。
 
 ---
 
@@ -259,8 +267,9 @@ tesseract link
    ```bash
    tesseract sync-rules
    ```
-   *（預設同步通用標準 `AGENTS.md` 與 `CLAUDE.md`；亦可手動指定目標，如：`tesseract sync-rules agents claude cursor`）*
-   - 自動在專案根目錄的 `AGENTS.md`（支援 Antigravity / Gemini、Cursor、Windsurf、Codex 等）與 `CLAUDE.md` 嵌入指針，並自動清理舊版僅含自動指針的冗餘 `.cursorrules` / `.windsurfrules` / `GEMINI.md`。
+   *（預設收斂至單一通用標準 `AGENTS.md`；亦可手動指定目標，如：`tesseract sync-rules agents claude cursor`）*
+   - 預設模式會在專案根目錄建立或更新 `AGENTS.md`（支援 Antigravity、Claude Code v2.1.277+、Gemini CLI 搭配 `contextFileName`、Cursor、Windsurf、Codex 等），並將既有 `CLAUDE.md` / `GEMINI.md` / `.cursorrules` / `.windsurfrules` 中的自訂規則自動遷移進 `AGENTS.md` 後清理冗餘檔案。
+   - 若處於多人協作專案而需保留獨立 `CLAUDE.md`，可改指定明確目標：`tesseract sync-rules agents claude`。
    - **非破壞性更新**：以標記區塊（`<!-- tesseract-rule-start -->`）插入，100% 保留現有檔案中原本的 build、test 等指令。
    - 所有的 AI Agent 進到該專案時，都會自然遵循 `tesseract/rule.md` 的專案規範！
 
@@ -284,6 +293,19 @@ tesseract read rule            # 讀取當前專案規範 rule.md
 tesseract search <關鍵字或#tag>
 tesseract search "#architecture"
 ```
+
+---
+
+### 版本升級與本機設定遷移
+
+拉取最新版本後，執行單一指令即可安全升級本機所有 AI 工具的 MCP、全域規則（`@include`）與雲端 Skills 設定：
+
+```bash
+git pull
+tesseract upgrade
+```
+
+也可以直接在這個儲存庫開啟 AI Agent（Antigravity / Claude Code / Gemini CLI）並指示：「請依照 `AGENTS.md` 的版本升級 SOP，幫我把本機 Tesseract 環境升級到最新設定」，AI 會自動檢查 `PATH`、執行 `tesseract upgrade` 並驗證所有設定檔狀態。
 
 ---
 

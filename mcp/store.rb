@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'yaml'
 require 'fileutils'
 require 'pathname'
 require 'date'
@@ -69,12 +70,11 @@ module Tesseract
         rescue StandardError
           ''
         end
-        name_match = content.match(/^name:\s*(.+)$/)
-        desc_match = content.match(/^description:\s*(.+)$/)
+        frontmatter = parse_skill_frontmatter(content)
         skills << {
           id: dir_name,
-          name: name_match ? name_match[1].strip : dir_name,
-          description: desc_match ? desc_match[1].strip : 'Tesseract Skill',
+          name: (frontmatter['name'] && !frontmatter['name'].to_s.strip.empty?) ? frontmatter['name'].to_s.strip : dir_name,
+          description: (frontmatter['description'] && !frontmatter['description'].to_s.strip.empty?) ? frontmatter['description'].to_s.strip : 'Tesseract Skill',
           path: file
         }
       end
@@ -443,6 +443,25 @@ module Tesseract
     end
 
     private
+
+    def parse_skill_frontmatter(content)
+      if content =~ /\A---\s*\n(.*?)\n---(?:\s*\n|\z)/m
+        raw_yaml = Regexp.last_match(1)
+        begin
+          parsed = YAML.safe_load(raw_yaml)
+          return parsed.transform_keys(&:to_s) if parsed.is_a?(Hash)
+        rescue Psych::SyntaxError, StandardError
+          # Fallback to simple line extraction for loosely formatted frontmatter
+        end
+      end
+
+      result = {}
+      name_match = content.match(/^name:\s*(.+)$/)
+      desc_match = content.match(/^description:\s*(.+)$/)
+      result['name'] = name_match[1].strip if name_match
+      result['description'] = desc_match[1].strip if desc_match
+      result
+    end
 
     def extract_title_and_tags(file_or_content)
       content = file_or_content.is_a?(Pathname) ? file_or_content.read(encoding: 'UTF-8') : file_or_content.to_s

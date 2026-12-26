@@ -14,6 +14,14 @@
 ruby test/test_mcp_server.rb
 ```
 
+## 版本升級與本機設定遷移 SOP（當使用者拉取最新版並要求升級設定時）
+若使用者剛 `git pull` 最新版 Tesseract 並請你協助將本機環境升級為最新設定，請依序檢查與執行以下步驟：
+1. 檢查 `which tesseract` 與 `~/.zshrc`（或 `~/.bashrc`）中的 `PATH`，確認指向當前 Tesseract 儲存庫的 `bin/`，沒有殘留舊目錄或備份目錄。
+2. 執行 `<repo>/bin/tesseract upgrade`（會以冪等方式更新 Antigravity、Gemini CLI、Claude Code、Claude Desktop、Cursor 的 MCP 設定、全域規則 `~/.tesseract_rule.md` + 原生 `@include`，以及各平台雲端 Skills 軟連結）。
+3. 執行 `<repo>/bin/tesseract config` 驗證所有已安裝的 AI 工具皆指向目前的 `bin/tesseract-mcp` 且無路徑漂移警告。
+4. 檢查全域規則檔（`~/.gemini/config/GEMINI.md`、`~/.gemini/GEMINI.md`、`~/.claude/CLAUDE.md`）已從舊式直接 symlink 遷移為原生 include 語法，且既有個人自訂內容未被覆蓋。
+5. 若使用者希望同時更新既有專案的規則檔，可於各已連結專案執行 `tesseract sync-rules`（預設收斂為單一 `AGENTS.md`）。
+
 ## 知識庫記錄（Dogfooding / 自我記錄）
 - 本專案透過 MCP 連結至 iCloud 知識庫中的 `tesseract` domain。
 - 開發本專案過程中的任何架構設計決策、重構心得與問題解法，請透過 `tesseract_save_knowledge` 即時記錄並更新知識庫。

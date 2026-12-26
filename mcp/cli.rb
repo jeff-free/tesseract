@@ -40,6 +40,8 @@ module Tesseract
         cmd_init(args)
       when 'config'
         cmd_config(args)
+      when 'upgrade'
+        cmd_upgrade
       when 'mcp-install', 'install-mcp'
         cmd_mcp_install
       when 'mcp-config'
@@ -498,7 +500,9 @@ module Tesseract
 
       statuses.each do |s|
         if s[:installed]
-          puts "  ✓ #{s[:name].ljust(26)} [已啟用] (#{s[:path]})"
+          path_mismatch = s[:command] && s[:command] != installer.mcp_bin
+          mismatch_note = path_mismatch ? " ⚠ 指向舊路徑: #{s[:command]}" : ''
+          puts "  ✓ #{s[:name].ljust(26)} [已啟用] (#{s[:path]})#{mismatch_note}"
         elsif s[:detected]
           puts "  ○ #{s[:name].ljust(26)} [未註冊] (#{s[:path]})"
         else
@@ -508,6 +512,7 @@ module Tesseract
 
       puts ''
       puts '可用操作指令：'
+      puts '  tesseract upgrade              -> 升級／重新同步本機 MCP、全域規則與雲端 Skills'
       puts '  tesseract config mcp install   -> 自動註冊/更新 MCP 至所有偵測到的 AI 工具'
       puts '  tesseract config mcp show      -> 顯示手動設定用的 JSON 代碼'
       puts ''
@@ -519,6 +524,18 @@ module Tesseract
 
       puts ''
       cmd_mcp_install
+    end
+
+    def cmd_upgrade
+      puts '=== Tesseract 設定升級與對齊 (Upgrade) ==='
+      puts ''
+      puts "目前執行檔來源：#{File.expand_path('../bin/tesseract', __dir__)}"
+      puts "知識庫路徑 (Vault)：#{@store.domains_root}"
+      puts ''
+      cmd_mcp_install
+      puts '💡 若既有專案根目錄仍殘留舊版規則檔（如多餘的 CLAUDE.md / GEMINI.md / .cursorrules），'
+      puts '   可至該專案目錄執行：tesseract sync-rules'
+      puts ''
     end
 
     def cmd_mcp_install
@@ -577,8 +594,8 @@ module Tesseract
       puts ''
       puts "  claude mcp add tesseract -- \"#{mcp_bin}\""
       puts ''
-      puts '── 2. Google Antigravity / Gemini CLI ─────────────────'
-      puts '在 ~/.gemini/antigravity-ide/mcp_config.json 或專案 .gemini/mcp_config.json 加入：'
+      puts '── 2. Google Antigravity ──────────────────────────────'
+      puts '在 ~/.gemini/config/mcp_config.json 加入：'
       puts ''
       puts JSON.pretty_generate({
                                   mcpServers: {
@@ -588,7 +605,19 @@ module Tesseract
                                   }
                                 })
       puts ''
-      puts '── 3. Claude Desktop (claude_desktop_config.json) ─────'
+      puts '── 3. Gemini CLI (~/.gemini/settings.json) ────────────'
+      puts '在 ~/.gemini/settings.json 加入（並建議加入 contextFileName 支援 AGENTS.md）：'
+      puts ''
+      puts JSON.pretty_generate({
+                                  contextFileName: %w[GEMINI.md AGENTS.md],
+                                  mcpServers: {
+                                    tesseract: {
+                                      command: mcp_bin.to_s
+                                    }
+                                  }
+                                })
+      puts ''
+      puts '── 4. Claude Desktop (claude_desktop_config.json) ─────'
       puts '路徑: ~/Library/Application Support/Claude/claude_desktop_config.json'
       puts ''
       puts JSON.pretty_generate({
@@ -599,7 +628,7 @@ module Tesseract
                                   }
                                 })
       puts ''
-      puts '── 4. Cursor (.cursor/mcp.json) ───────────────────────'
+      puts '── 5. Cursor (.cursor/mcp.json) ───────────────────────'
       puts ''
       puts JSON.pretty_generate({
                                   mcpServers: {
@@ -776,7 +805,8 @@ module Tesseract
           init [domain] [--global]     初始化知識庫並連結當前專案 (自動建立 symlink、rule.md 與同步 AI 規範)
           link [路徑] [domain]         將既有專案連結到知識 domain (建立 symlink，預設同資料夾名)
           new <名稱> [路徑]            建立專案資料夾 + iCloud 知識庫 + 連結（一步完成）
-          sync-rules [targets]         同步專案 AI 設定檔（預設 AGENTS.md 與 CLAUDE.md）指向 tesseract/rule.md
+          sync-rules [targets]         同步專案 AI 設定檔（預設收斂至單一 AGENTS.md）指向 tesseract/rule.md
+          upgrade                      拉取新版後一鍵重新對齊 MCP、全域規則 (@include) 與雲端 Skills
           config                       查看與管理 Tesseract 設定 (MCP 狀態與管理)
           status                       列出當前專案、所有 domain 與已連結專案狀態
           mcp                          啟動 Tesseract MCP Server (Stdio JSON-RPC)

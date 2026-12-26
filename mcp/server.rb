@@ -21,7 +21,8 @@ module Tesseract
   class MCPServer
     SERVER_NAME = 'tesseract-mcp'
     SERVER_VERSION = '1.0.0'
-    PROTOCOL_VERSION = '2024-11-05'
+    SUPPORTED_PROTOCOL_VERSIONS = %w[2025-11-25 2025-06-18 2025-03-26 2024-11-05].freeze
+    PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS.first
 
     attr_reader :store
 
@@ -147,8 +148,15 @@ module Tesseract
         end
       end
 
+      requested_version = params['protocolVersion'].to_s
+      negotiated_version = if SUPPORTED_PROTOCOL_VERSIONS.include?(requested_version)
+                             requested_version
+                           else
+                             PROTOCOL_VERSION
+                           end
+
       send_response(id, {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion: negotiated_version,
         capabilities: {
           tools: {},
           resources: {},

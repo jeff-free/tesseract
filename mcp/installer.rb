@@ -14,12 +14,13 @@ module Tesseract
 
     # Auto-detects and installs MCP config into all found AI tool configuration files
     def install_all(_store = nil)
-      results = []
-      results << install_claude_code
-      results << install_antigravity
-      results << install_claude_desktop
-      results << install_cursor
-      results.compact
+      [
+        install_claude_code,
+        install_antigravity,
+        install_gemini_cli,
+        install_claude_desktop,
+        install_cursor
+      ].compact
     end
 
     # Installs and symlinks Tesseract skills from iCloud Vault into AI agents
@@ -29,65 +30,33 @@ module Tesseract
       store.ensure_default_skills!
       results = []
 
-      # 1. Google Antigravity / Gemini Skills (~/.gemini/config/skills/)
-      gemini_root = Pathname.new(File.expand_path('~/.gemini/config'))
-      if File.exist?(File.expand_path('~/.gemini'))
-        skills_dir = gemini_root.join('skills')
-        FileUtils.mkdir_p(skills_dir)
-
-        # Clean up legacy broken symlinks
-        legacy_hyperfold = skills_dir.join('hyperfold')
-        legacy_hyperfold.unlink if legacy_hyperfold.symlink?
-
-        store.list_skills.each do |skill|
-          target = skills_dir.join(skill[:name])
-          source_dir = Pathname.new(skill[:path]).parent
-
-          target.unlink if target.symlink? || target.file?
-          FileUtils.rm_rf(target) if target.directory? && !target.symlink?
-
-          begin
-            File.symlink(source_dir.to_s, target.to_s)
-            results << { target: 'Google Antigravity / Gemini', skill: skill[:name], path: target.to_s,
-                         success: true }
-          rescue StandardError => e
-            results << { target: 'Google Antigravity / Gemini', skill: skill[:name], error: e.message,
-                         success: false }
-          end
-        end
+      # 1. Google Antigravity (~/.gemini/config/skills/)
+      if antigravity_detected?
+        skills_dir = Pathname.new(File.expand_path('~/.gemini/config/skills'))
+        results.concat(link_skills_into(store: store, skills_dir: skills_dir, target_name: 'Google Antigravity'))
       end
 
-      # 2. Claude Code Global Skills (~/.claude/skills/)
+      # 2. Gemini CLI (~/.gemini/skills/)
+      if gemini_cli_detected?
+        skills_dir = Pathname.new(File.expand_path('~/.gemini/skills'))
+        results.concat(link_skills_into(store: store, skills_dir: skills_dir, target_name: 'Gemini CLI'))
+      end
+
+      # 3. Claude Code (~/.claude/skills/)
       claude_root = Pathname.new(File.expand_path('~/.claude'))
       if claude_root.exist?
         skills_dir = claude_root.join('skills')
-        FileUtils.mkdir_p(skills_dir)
-
-        # Clean up legacy broken symlinks
-        legacy_hyperfold = skills_dir.join('hyperfold')
-        legacy_hyperfold.unlink if legacy_hyperfold.symlink?
-
-        store.list_skills.each do |skill|
-          target = skills_dir.join(skill[:name])
-          source_dir = Pathname.new(skill[:path]).parent
-
-          target.unlink if target.symlink? || target.file?
-          FileUtils.rm_rf(target) if target.directory? && !target.symlink?
-
-          begin
-            File.symlink(source_dir.to_s, target.to_s)
-            results << { target: 'Claude Code', skill: skill[:name], path: target.to_s, success: true }
-          rescue StandardError => e
-            results << { target: 'Claude Code', skill: skill[:name], error: e.message, success: false }
-          end
-        end
+        results.concat(link_skills_into(store: store, skills_dir: skills_dir, target_name: 'Claude Code'))
       end
 
       results
     end
 
     # Symlinks _global/rule.md to ~/.tesseract_rule.md and configures native include directives
-    # in machine-level global AI rule files (~/.gemini/config/GEMINI.md and ~/.claude/CLAUDE.md)
+    # in machine-level global AI rule files:
+    # - Google Antigravity: ~/.gemini/config/GEMINI.md -> @[tesseract_rule](/abs/path/.tesseract_rule.md)
+    # - Gemini CLI:         ~/.gemini/GEMINI.md        -> @~/.tesseract_rule.md
+    # - Claude Code:        ~/.claude/CLAUDE.md        -> @~/.tesseract_rule.md
     def install_global_rules(store)
       return [] unless store
 
@@ -101,16 +70,25 @@ module Tesseract
       tesseract_rule_link = Pathname.new(File.expand_path('~/.tesseract_rule.md'))
       results << link_global_rule_file(global_rule, tesseract_rule_link, 'Tesseract Global Rule (~/.tesseract_rule.md)')
 
-      # 1. Google Antigravity / Gemini Global Rule (~/.gemini/config/GEMINI.md)
-      if File.exist?(File.expand_path('~/.gemini'))
-        gemini_root = Pathname.new(File.expand_path('~/.gemini/config'))
-        FileUtils.mkdir_p(gemini_root)
-        target = gemini_root.join('GEMINI.md')
+      # 1. Google Antigravity Global Rule (~/.gemini/config/GEMINI.md)
+      if antigravity_detected?
+        gemini_config_root = Pathname.new(File.expand_path('~/.gemini/config'))
+        FileUtils.mkdir_p(gemini_config_root)
+        target = gemini_config_root.join('GEMINI.md')
         include_line = "@[tesseract_rule](#{tesseract_rule_link})"
-        results << ensure_global_rule_include(target, include_line, 'Google Antigravity / Gemini')
+        results << ensure_global_rule_include(target, include_line, 'Google Antigravity')
       end
 
-      # 2. Claude Code Global Rule (~/.claude/CLAUDE.md)
+      # 2. Gemini CLI Global Rule (~/.gemini/GEMINI.md)
+      if gemini_cli_detected?
+        gemini_root = Pathname.new(File.expand_path('~/.gemini'))
+        FileUtils.mkdir_p(gemini_root)
+        target = gemini_root.join('GEMINI.md')
+        include_line = '@~/.tesseract_rule.md'
+        results << ensure_global_rule_include(target, include_line, 'Gemini CLI')
+      end
+
+      # 3. Claude Code Global Rule (~/.claude/CLAUDE.md)
       claude_root = Pathname.new(File.expand_path('~/.claude'))
       if claude_root.exist?
         target = claude_root.join('CLAUDE.md')
@@ -157,6 +135,7 @@ module Tesseract
       [
         check_claude_code,
         check_antigravity,
+        check_gemini_cli,
         check_claude_desktop,
         check_cursor
       ].compact
@@ -164,55 +143,33 @@ module Tesseract
 
     def check_claude_code
       path = Pathname.new(File.expand_path('~/.claude.json'))
-      return { name: 'Claude Code', path: path.to_s, installed: false, detected: false } unless path.file?
-
-      data = begin
-        JSON.parse(path.read(encoding: 'UTF-8'))
-      rescue StandardError
-        {}
+      claude_dir = Pathname.new(File.expand_path('~/.claude'))
+      unless path.file? || claude_dir.directory?
+        return { name: 'Claude Code', path: path.to_s, installed: false, detected: false }
       end
-      installed = !data.dig('mcpServers', 'tesseract').nil?
-      {
-        name: 'Claude Code',
-        path: path.to_s,
-        installed: installed,
-        detected: true,
-        command: data.dig('mcpServers', 'tesseract', 'command')
-      }
-    rescue StandardError => e
-      { name: 'Claude Code', path: path.to_s, installed: false, detected: true, error: e.message }
+
+      inspect_mcp_config(name: 'Claude Code', path: path)
     end
 
     def check_antigravity
-      path = Pathname.new(File.expand_path('~/.gemini/antigravity-ide/mcp_config.json'))
-      alt_path = Pathname.new(File.expand_path('~/.gemini/config/mcp_config.json'))
-      target = path.file? ? path : alt_path
+      primary_path = Pathname.new(File.expand_path('~/.gemini/config/mcp_config.json'))
+      legacy_path = Pathname.new(File.expand_path('~/.gemini/antigravity-ide/mcp_config.json'))
 
-      unless target.file? || target.parent.directory?
-        return { name: 'Google Antigravity / Gemini', path: path.to_s, installed: false,
-                 detected: false }
+      unless antigravity_detected?
+        return { name: 'Google Antigravity', path: primary_path.to_s, installed: false, detected: false }
       end
 
-      content = target.file? ? target.read(encoding: 'UTF-8').strip : ''
-      data = if content.empty?
-               {}
-             else
-               begin
-                 JSON.parse(content)
-               rescue StandardError
-                 {}
-               end
-             end
-      installed = !data.dig('mcpServers', 'tesseract').nil?
-      {
-        name: 'Google Antigravity / Gemini',
-        path: target.to_s,
-        installed: installed,
-        detected: true,
-        command: data.dig('mcpServers', 'tesseract', 'command')
-      }
-    rescue StandardError => e
-      { name: 'Google Antigravity / Gemini', path: target.to_s, installed: false, detected: true, error: e.message }
+      target = primary_path.file? || !legacy_path.file? ? primary_path : legacy_path
+      inspect_mcp_config(name: 'Google Antigravity', path: target)
+    end
+
+    def check_gemini_cli
+      path = Pathname.new(File.expand_path('~/.gemini/settings.json'))
+      unless gemini_cli_detected?
+        return { name: 'Gemini CLI', path: path.to_s, installed: false, detected: false }
+      end
+
+      inspect_mcp_config(name: 'Gemini CLI', path: path)
     end
 
     def check_claude_desktop
@@ -220,26 +177,7 @@ module Tesseract
       path = dir.join('claude_desktop_config.json')
       return { name: 'Claude Desktop', path: path.to_s, installed: false, detected: false } unless dir.directory?
 
-      content = path.file? ? path.read(encoding: 'UTF-8').strip : ''
-      data = if content.empty?
-               {}
-             else
-               begin
-                 JSON.parse(content)
-               rescue StandardError
-                 {}
-               end
-             end
-      installed = !data.dig('mcpServers', 'tesseract').nil?
-      {
-        name: 'Claude Desktop',
-        path: path.to_s,
-        installed: installed,
-        detected: true,
-        command: data.dig('mcpServers', 'tesseract', 'command')
-      }
-    rescue StandardError => e
-      { name: 'Claude Desktop', path: path.to_s, installed: false, detected: true, error: e.message }
+      inspect_mcp_config(name: 'Claude Desktop', path: path)
     end
 
     def check_cursor
@@ -247,162 +185,158 @@ module Tesseract
       path = dir.join('mcp.json')
       return { name: 'Cursor', path: path.to_s, installed: false, detected: false } unless dir.directory?
 
-      content = path.file? ? path.read(encoding: 'UTF-8').strip : ''
-      data = if content.empty?
-               {}
-             else
-               begin
-                 JSON.parse(content)
-               rescue StandardError
-                 {}
-               end
-             end
-      installed = !data.dig('mcpServers', 'tesseract').nil?
-      {
-        name: 'Cursor',
-        path: path.to_s,
-        installed: installed,
-        detected: true,
-        command: data.dig('mcpServers', 'tesseract', 'command')
-      }
-    rescue StandardError => e
-      { name: 'Cursor', path: path.to_s, installed: false, detected: true, error: e.message }
+      inspect_mcp_config(name: 'Cursor', path: path)
     end
 
     def install_claude_code
       path = Pathname.new(File.expand_path('~/.claude.json'))
-      data = if path.file?
-               begin
-                 JSON.parse(path.read(encoding: 'UTF-8'))
-               rescue StandardError
-                 {}
-               end
-             else
-               {}
-             end
+      claude_dir = Pathname.new(File.expand_path('~/.claude'))
+      return nil unless path.file? || claude_dir.directory?
 
-      data['mcpServers'] ||= {}
-      data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-      path.write(JSON.pretty_generate(data), encoding: 'UTF-8')
-
-      { name: 'Claude Code', path: path.to_s, success: true }
-    rescue StandardError => e
-      { name: 'Claude Code', error: e.message, success: false }
+      write_mcp_server(name: 'Claude Code', path: path)
     end
 
     def install_antigravity
-      candidates = [
-        Pathname.new(File.expand_path('~/.gemini/antigravity-ide/mcp_config.json')),
-        Pathname.new(File.expand_path('~/.gemini/config/mcp_config.json'))
-      ]
+      return nil unless antigravity_detected?
 
-      installed_paths = []
-      candidates.each do |path|
-        next unless path.parent.parent.directory? || path.parent.directory? || path.file?
+      primary_path = Pathname.new(File.expand_path('~/.gemini/config/mcp_config.json'))
+      result = write_mcp_server(name: 'Google Antigravity', path: primary_path)
 
-        FileUtils.mkdir_p(path.parent)
-        data = if path.file?
-                 begin
-                   content = path.read(encoding: 'UTF-8').strip
-                   content.empty? ? {} : JSON.parse(content)
-                 rescue StandardError
-                   {}
-                 end
-               else
-                 {}
-               end
-
-        data['mcpServers'] ||= {}
-        data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-        path.write(JSON.pretty_generate(data), encoding: 'UTF-8')
-        installed_paths << path.to_s
+      # Keep existing legacy Antigravity IDE config in sync if present as a separate file
+      legacy_path = Pathname.new(File.expand_path('~/.gemini/antigravity-ide/mcp_config.json'))
+      if legacy_path.file? && !legacy_path.symlink?
+        write_mcp_server(name: 'Google Antigravity (Legacy IDE)', path: legacy_path)
       end
 
-      sync_antigravity_mcp_metadata if installed_paths.any?
-
-      { name: 'Google Antigravity / Gemini', path: installed_paths.first, success: true } if installed_paths.any?
-    rescue StandardError => e
-      { name: 'Google Antigravity / Gemini', error: e.message, success: false }
+      result
     end
 
-    def sync_antigravity_mcp_metadata
-      require_relative 'prompts' unless defined?(Tesseract::Prompts)
-      require_relative 'tools' unless defined?(Tesseract::Tools)
+    def install_gemini_cli
+      return nil unless gemini_cli_detected?
 
-      agy_dirs = [
-        Pathname.new(File.expand_path('~/.gemini/antigravity-cli')),
-        Pathname.new(File.expand_path('~/.gemini/antigravity-ide'))
-      ]
+      path = Pathname.new(File.expand_path('~/.gemini/settings.json'))
+      FileUtils.mkdir_p(path.parent)
+      data = read_json_file(path: path)
+      data['mcpServers'] ||= {}
+      data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
+      ensure_gemini_context_filenames!(data: data)
 
-      agy_dirs.each do |agy_dir|
-        next unless agy_dir.directory?
-
-        mcp_dir = agy_dir.join('mcp', 'tesseract')
-        FileUtils.mkdir_p(mcp_dir)
-
-        mcp_dir.join('instructions.md').write(Prompts::INSTRUCTIONS, encoding: 'UTF-8')
-
-        Tools::TOOLS_LIST.each do |tool|
-          schema_payload = {
-            name: tool[:name],
-            description: tool[:description],
-            parameters: tool[:inputSchema]
-          }
-          mcp_dir.join("#{tool[:name]}.json").write(JSON.generate(schema_payload), encoding: 'UTF-8')
-        end
-      end
-    rescue StandardError
-      nil
+      path.write("#{JSON.pretty_generate(data)}\n", encoding: 'UTF-8')
+      { name: 'Gemini CLI', path: path.to_s, success: true }
+    rescue StandardError => e
+      { name: 'Gemini CLI', path: path.to_s, error: e.message, success: false }
     end
 
     def install_claude_desktop
       dir = Pathname.new(File.expand_path('~/Library/Application Support/Claude'))
       return nil unless dir.directory?
 
-      path = dir.join('claude_desktop_config.json')
-      data = if path.file?
-               begin
-                 content = path.read(encoding: 'UTF-8').strip
-                 content.empty? ? {} : JSON.parse(content)
-               rescue StandardError
-                 {}
-               end
-             else
-               {}
-             end
-
-      data['mcpServers'] ||= {}
-      data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-      path.write(JSON.pretty_generate(data), encoding: 'UTF-8')
-
-      { name: 'Claude Desktop', path: path.to_s, success: true }
-    rescue StandardError => e
-      { name: 'Claude Desktop', error: e.message, success: false }
+      write_mcp_server(name: 'Claude Desktop', path: dir.join('claude_desktop_config.json'))
     end
 
     def install_cursor
       dir = Pathname.new(File.expand_path('~/.cursor'))
       return nil unless dir.directory?
 
-      path = dir.join('mcp.json')
-      data = if path.file?
-               begin
-                 content = path.read(encoding: 'UTF-8').strip
-                 content.empty? ? {} : JSON.parse(content)
-               rescue StandardError
-                 {}
-               end
-             else
-               {}
-             end
+      write_mcp_server(name: 'Cursor', path: dir.join('mcp.json'))
+    end
 
+    private
+
+    def antigravity_detected?
+      File.directory?(File.expand_path('~/.gemini/config')) ||
+        File.directory?(File.expand_path('~/.gemini/antigravity')) ||
+        File.directory?(File.expand_path('~/.gemini/antigravity-cli')) ||
+        File.directory?(File.expand_path('~/.gemini/antigravity-ide')) ||
+        File.exist?(File.expand_path('~/.gemini'))
+    end
+
+    def gemini_cli_detected?
+      File.file?(File.expand_path('~/.gemini/settings.json')) || command_available?('gemini')
+    end
+
+    def command_available?(cmd)
+      ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).any? do |dir|
+        next false if dir.empty?
+
+        candidate = File.join(dir, cmd)
+        File.file?(candidate) && File.executable?(candidate)
+      end
+    end
+
+    def link_skills_into(store:, skills_dir:, target_name:)
+      FileUtils.mkdir_p(skills_dir)
+
+      # Clean up legacy broken symlinks
+      legacy_hyperfold = skills_dir.join('hyperfold')
+      legacy_hyperfold.unlink if legacy_hyperfold.symlink?
+
+      results = []
+      store.list_skills.each do |skill|
+        target = skills_dir.join(skill[:name])
+        source_dir = Pathname.new(skill[:path]).parent
+
+        target.unlink if target.symlink? || target.file?
+        FileUtils.rm_rf(target) if target.directory? && !target.symlink?
+
+        begin
+          File.symlink(source_dir.to_s, target.to_s)
+          results << { target: target_name, skill: skill[:name], path: target.to_s, success: true }
+        rescue StandardError => e
+          results << { target: target_name, skill: skill[:name], error: e.message, success: false }
+        end
+      end
+      results
+    end
+
+    def inspect_mcp_config(name:, path:)
+      data = read_json_file(path: path)
+      command = data.dig('mcpServers', 'tesseract', 'command')
+      {
+        name: name,
+        path: path.to_s,
+        installed: !command.nil?,
+        detected: true,
+        command: command
+      }
+    rescue StandardError => e
+      { name: name, path: path.to_s, installed: false, detected: true, error: e.message }
+    end
+
+    def write_mcp_server(name:, path:)
+      FileUtils.mkdir_p(path.parent)
+      data = read_json_file(path: path)
       data['mcpServers'] ||= {}
       data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-      path.write(JSON.pretty_generate(data), encoding: 'UTF-8')
+      path.write("#{JSON.pretty_generate(data)}\n", encoding: 'UTF-8')
 
-      { name: 'Cursor', path: path.to_s, success: true }
+      { name: name, path: path.to_s, success: true }
     rescue StandardError => e
-      { name: 'Cursor', error: e.message, success: false }
+      { name: name, path: path.to_s, error: e.message, success: false }
+    end
+
+    def read_json_file(path:)
+      return {} unless path.file?
+
+      content = path.read(encoding: 'UTF-8').strip
+      return {} if content.empty?
+
+      JSON.parse(content)
+    rescue StandardError
+      {}
+    end
+
+    # Ensure Gemini CLI recognizes AGENTS.md alongside GEMINI.md so projects stay clean with a single AGENTS.md
+    def ensure_gemini_context_filenames!(data:)
+      current = data['contextFileName']
+      case current
+      when nil
+        data['contextFileName'] = %w[GEMINI.md AGENTS.md]
+      when String
+        data['contextFileName'] = [current, 'AGENTS.md'].uniq
+      when Array
+        data['contextFileName'] = (current + ['AGENTS.md']).uniq
+      end
     end
   end
 end

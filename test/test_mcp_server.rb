@@ -190,6 +190,63 @@ class TestTesseractStore < Minitest::Test
     assert_includes read_res[:content], '[[api-gateway]]'
   end
 
+  def test_hyperfold_backlinks_without_content_appends_to_existing_topic
+    @store.save_topic(
+      domain: 'global',
+      topic: 'existing-note',
+      content: "# Existing Note\n\nOriginal details.",
+      summary: 'Seed note'
+    )
+
+    Tesseract::Tools.handle_tool_call(
+      @store,
+      'tesseract_hyperfold',
+      {
+        'topic' => 'existing-note',
+        'domain' => 'global',
+        'backlinks' => ['[[related-a]]'],
+        'summary' => 'Add first backlink'
+      }
+    )
+
+    Tesseract::Tools.handle_tool_call(
+      @store,
+      'tesseract_hyperfold',
+      {
+        'topic' => 'existing-note',
+        'domain' => 'global',
+        'backlinks' => ['[[related-a]]', '[[related-b]]'],
+        'summary' => 'Add second backlink'
+      }
+    )
+
+    content = @store.read_topic(topic: 'existing-note', domain: 'global')[:content]
+    assert_includes content, 'Original details.'
+    assert_includes content, '- [[related-a]]'
+    assert_includes content, '- [[related-b]]'
+    assert_equal 1, content.scan('## 維度關聯 (Hyperfold Backlinks)').size
+  end
+
+  def test_list_skills_parses_multiline_yaml_frontmatter
+    custom_dir = @store.global_skills_dir.join('multiline-skill')
+    FileUtils.mkdir_p(custom_dir)
+    custom_dir.join('SKILL.md').write(<<~MARKDOWN, encoding: 'UTF-8')
+      ---
+      name: multiline-skill
+      description: >-
+        First line of description
+        and second line joined.
+      ---
+
+      # Multiline Skill
+    MARKDOWN
+
+    skill = @store.list_skills.find { |s| s[:id] == 'multiline-skill' }
+    refute_nil skill
+    assert_equal 'multiline-skill', skill[:name]
+    assert_equal 'First line of description and second line joined.', skill[:description]
+  end
+
   def test_skills_initialization_and_listing
     skills = @store.list_skills
     assert skills.any?, 'Default skills should be initialized'
@@ -306,6 +363,51 @@ class TestMCPInstaller < Minitest::Test
     @installer.install_global_rules(store)
     assert_includes File.read(claude_rule, encoding: 'UTF-8'), '# Custom Claude Settings'
     assert_equal 1, File.read(claude_rule, encoding: 'UTF-8').scan('@~/.tesseract_rule.md').size
+  end
+
+  def test_install_antigravity_uses_config_path_without_writing_legacy_cache
+    FileUtils.mkdir_p(File.join(@tmpdir, '.gemini', 'config'))
+    FileUtils.mkdir_p(File.join(@tmpdir, '.gemini', 'antigravity-cli'))
+
+    result = @installer.install_antigravity
+    assert result[:success]
+    assert_equal File.join(@tmpdir, '.gemini', 'config', 'mcp_config.json'), result[:path]
+
+    data = JSON.parse(File.read(result[:path], encoding: 'UTF-8'))
+    assert_equal @mcp_bin, data.dig('mcpServers', 'tesseract', 'command')
+
+    # Legacy IDE config and manual metadata cache should not be created
+    refute File.exist?(File.join(@tmpdir, '.gemini', 'antigravity-ide', 'mcp_config.json'))
+    refute Dir.exist?(File.join(@tmpdir, '.gemini', 'antigravity-cli', 'mcp', 'tesseract'))
+  end
+
+  def test_install_gemini_cli_configures_settings_skills_and_global_rule
+    gemini_dir = File.join(@tmpdir, '.gemini')
+    FileUtils.mkdir_p(gemini_dir)
+    settings_path = File.join(gemini_dir, 'settings.json')
+    File.write(settings_path, JSON.pretty_generate({ 'ui' => { 'theme' => 'GitHub' } }), encoding: 'UTF-8')
+
+    vault_dir = File.join(@tmpdir, 'vault')
+    store = Tesseract::Store.new(domains_root: vault_dir, cwd: @tmpdir)
+
+    mcp_result = @installer.install_gemini_cli
+    assert mcp_result[:success]
+    assert_equal settings_path, mcp_result[:path]
+
+    settings_data = JSON.parse(File.read(settings_path, encoding: 'UTF-8'))
+    assert_equal 'GitHub', settings_data.dig('ui', 'theme')
+    assert_equal @mcp_bin, settings_data.dig('mcpServers', 'tesseract', 'command')
+    assert_equal %w[GEMINI.md AGENTS.md], settings_data['contextFileName']
+
+    skill_results = @installer.install_skills(store)
+    assert skill_results.any? { |r| r[:target] == 'Gemini CLI' && r[:success] }
+    assert File.symlink?(File.join(gemini_dir, 'skills', 'tesseract-hyperfold'))
+
+    rule_results = @installer.install_global_rules(store)
+    assert rule_results.any? { |r| r[:target] == 'Gemini CLI' && r[:success] }
+    gemini_cli_rule = File.join(gemini_dir, 'GEMINI.md')
+    assert File.file?(gemini_cli_rule)
+    assert_includes File.read(gemini_cli_rule, encoding: 'UTF-8'), '@~/.tesseract_rule.md'
   end
 end
 
@@ -505,6 +607,31 @@ class TestTesseractCLI < Minitest::Test
     assert_includes out, 'Tesseract 設定管理'
     assert_includes out, 'AI Agent MCP 註冊狀態'
     assert_includes out, 'Claude Code'
+    assert_includes out, 'Gemini CLI'
+  end
+
+  def test_cli_upgrade_fixes_stale_mcp_path
+    FileUtils.mkdir_p(File.join(@fake_home, '.gemini', 'config'))
+    mcp_config = File.join(@fake_home, '.gemini', 'config', 'mcp_config.json')
+    File.write(mcp_config, JSON.pretty_generate({
+                                                  'mcpServers' => {
+                                                    'tesseract' => { 'command' => '/old/tesseract-backup/bin/tesseract-mcp' }
+                                                  }
+                                                }), encoding: 'UTF-8')
+
+    config_out, = capture_io do
+      Tesseract::CLI.new(['config'], @project_dir).run
+    end
+    assert_includes config_out, '指向舊路徑'
+
+    upgrade_out, = capture_io do
+      Tesseract::CLI.new(['upgrade'], @project_dir).run
+    end
+    assert_includes upgrade_out, 'Tesseract 設定升級與對齊'
+
+    updated = JSON.parse(File.read(mcp_config, encoding: 'UTF-8'))
+    expected_bin = File.expand_path('../bin/tesseract-mcp', __dir__)
+    assert_equal expected_bin, updated.dig('mcpServers', 'tesseract', 'command')
   end
 
   def test_cli_init_in_project_creates_symlink_and_rules
@@ -902,5 +1029,41 @@ class TestMCPProtocolIntegration < Minitest::Test
     ensure
       FileUtils.remove_entry(project_dir) if File.exist?(project_dir)
     end
+  end
+
+  def test_initialize_negotiates_protocol_version
+    bin_path = File.expand_path('../bin/tesseract-mcp', __dir__)
+    requests = [
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          clientInfo: { name: 'modern-client', version: '2.0' }
+        }
+      },
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          clientInfo: { name: 'legacy-client', version: '1.0' }
+        }
+      }
+    ]
+
+    input_data = "#{requests.map { |r| JSON.generate(r) }.join("\n")}\n"
+    stdout, stderr, status = Open3.capture3(
+      { 'TESSERACT_DOMAINS' => @tmpdir },
+      bin_path,
+      stdin_data: input_data
+    )
+
+    assert status.success?, "Server process failed: #{stderr}"
+    responses = stdout.lines.map(&:strip).reject(&:empty?).map { |l| JSON.parse(l) }
+    assert_equal '2025-11-25', responses.find { |r| r['id'] == 1 }.dig('result', 'protocolVersion')
+    assert_equal '2024-11-05', responses.find { |r| r['id'] == 2 }.dig('result', 'protocolVersion')
   end
 end
