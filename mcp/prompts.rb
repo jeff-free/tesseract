@@ -11,6 +11,7 @@ module Tesseract
       ## Working Principles:
 
       1. **Before Starting Tasks**:
+         - If the user's global rules (`~/.tesseract_rule.md`) are not already in your context, load them first with `tesseract_read_knowledge(topic: "rule", domain: "global")`.
          - List or read relevant knowledge topics using `tesseract_list_topics` or `tesseract_read_knowledge(topic: "index")`.
          - Check project-specific rules in `tesseract/rule.md` or via `tesseract_read_knowledge(topic: "rule")`.
          - Use `tesseract_search_knowledge` if looking for specific concepts, keywords, or tags.
@@ -20,7 +21,7 @@ module Tesseract
          - Use `tesseract_save_knowledge` to record insights autonomously.
          - **Transparency & Clarity**: Before calling `tesseract_save_knowledge`, briefly inform the user in chat what you are saving and why, and always provide a concise, descriptive `summary` parameter so the user can clearly inspect and approve it in the IDE confirmation dialog.
          - If the user specifies or updates project-specific note-taking rules or preferences, save them to the `rule` topic with `append: true` (project domain, or `global` for cross-project rules). The rule files on this machine are then updated automatically.
-   - The block between `tesseract-rule-start` and `tesseract-rule-end` in local rule files is a copy: never edit it directly.
+   - The block between `tesseract-rule-start` and `tesseract-rule-end` in local rule files is managed by Tesseract: never edit it directly.
    - Before a rule file is written for the first time, ask the user and pass their answer to `tesseract_sync_project_rules`. Never approve on their behalf.
 
       3. **Structure & Formatting**:

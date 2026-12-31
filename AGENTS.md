@@ -22,7 +22,7 @@ ruby test/test_rule_sync.rb
 1. 檢查 `which tesseract` 與 `~/.zshrc`（或 `~/.bashrc`）中的 `PATH`，確認指向當前 Tesseract 儲存庫的 `bin/`，沒有殘留舊目錄或備份目錄。
 2. 執行 `<repo>/bin/tesseract upgrade`（會更新各 AI 工具的 MCP 設定與 Skills 軟連結、修復目前專案失效的 `tesseract` 連結，並更新已授權的規則檔）。
 3. 執行 `<repo>/bin/tesseract config` 驗證所有已安裝的 AI 工具皆指向目前的 `bin/tesseract-mcp` 且無路徑漂移警告。
-4. 將「尚未授權」的規則檔逐一告知使用者並詢問是否允許寫入。**取得使用者明確同意後**，才執行 `<repo>/bin/tesseract sync-rules --approve <檔案路徑>`；不同意則用 `--deny`。不可代替使用者決定。舊版的 `@~/.tesseract_rule.md` 引用與軟連結會在授權後自動轉換並清理。
+4. 將「尚未授權」的規則檔逐一告知使用者並詢問是否允許寫入。**取得使用者明確同意後**，才執行 `<repo>/bin/tesseract sync-rules --approve <檔案路徑>`；不同意則用 `--deny`。不可代替使用者決定。已授權的全域規則檔若仍是舊版寫入的全文，會自動換成 `~/.tesseract_rule.md` 的引用，不需重新授權。
 5. 若出現「手動修改過」或格式錯誤等 ⚠ 提示，請向使用者說明並等待指示，不要自行覆蓋。
 6. 提醒使用者重新開啟 AI 工具，新版 MCP 才會生效。其他已連結的專案會在下次開啟時各自檢查。
 

@@ -46,6 +46,9 @@ class RuleSyncTestCase < Minitest::Test
   def state(results, path) = results.find { |r| r[:target].path.to_s == path }&.fetch(:state)
   def claude = "#{@home}/.claude/CLAUDE.md"
   def gemini = "#{@home}/.gemini/GEMINI.md"
+  # Codex gets a copy of the rules; asking for its path also makes it an installed tool.
+  def codex = "#{mkdir('home/.codex')}/AGENTS.md"
+  def rule_link = "#{@home}/.tesseract_rule.md"
   def agents = "#{@project}/AGENTS.md"
   def claude_local = "#{@project}/CLAUDE.local.md"
   def backups = Dir["#{@home}/.tesseract/backups/*"]
@@ -68,22 +71,22 @@ class TestRuleSyncApproval < RuleSyncTestCase
 
   def test_approved_file_keeps_user_text_and_then_updates_automatically
     original = "# Mine\r\n\r\ntrailing spaces  \nno newline at end"
-    write(claude, original)
-    assert_equal :updated, state(sync.approve([claude]), claude)
-    assert File.binread(claude).start_with?(original)
-    assert_includes File.read(claude), '- be kind'
+    write(codex, original)
+    assert_equal :updated, state(sync.approve([codex]), codex)
+    assert File.binread(codex).start_with?(original)
+    assert_includes File.read(codex), '- be kind'
     assert_equal original, File.binread(backups.first)
 
     write("#{@vault}/_global/rule.md", "# Global\n- be brave\n")
-    assert_equal :updated, state(sync.sync, claude)
-    text = File.read(claude)
+    assert_equal :updated, state(sync.sync, codex)
+    text = File.read(codex)
     assert_includes text, '- be brave'
     refute_includes text, '- be kind'
     assert_equal 1, text.scan('tesseract-rule-start').size
 
-    before = File.read(claude)
-    assert_equal :synced, state(sync.sync, claude)
-    assert_equal before, File.read(claude)
+    before = File.read(codex)
+    assert_equal :synced, state(sync.sync, codex)
+    assert_equal before, File.read(codex)
   end
 
   def test_denied_file_is_never_written
@@ -93,21 +96,21 @@ class TestRuleSyncApproval < RuleSyncTestCase
   end
 
   def test_approval_does_not_carry_over_to_another_vault
-    sync.approve([claude])
+    sync.approve([codex])
     other = mkdir('home/other-vault')
     write("#{other}/_global/rule.md", "# Other\n- other rule\n")
     results = Tesseract::RuleSync.new(Tesseract::Store.new(domains_root: other, cwd: @project)).sync
-    assert_equal :pending, state(results, claude)
-    refute_includes File.read(claude), 'other rule'
+    assert_equal :pending, state(results, codex)
+    refute_includes File.read(codex), 'other rule'
   end
 
   def test_damaged_decision_file_stops_syncing
-    sync.approve([claude])
+    sync.approve([codex])
     write("#{@home}/.tesseract/rule-sync.json", '{broken')
     write("#{@vault}/_global/rule.md", "# Global\n- new\n")
-    before = File.read(claude)
+    before = File.read(codex)
     assert_raises(RuntimeError) { sync.sync }
-    assert_equal before, File.read(claude)
+    assert_equal before, File.read(codex)
     assert_equal '{broken', File.read("#{@home}/.tesseract/rule-sync.json")
   end
 
@@ -121,16 +124,62 @@ class TestRuleSyncApproval < RuleSyncTestCase
   end
 end
 
+class TestRuleSyncReference < RuleSyncTestCase
+  def test_each_tool_gets_the_line_it_can_load_and_the_rules_stay_in_the_vault
+    refute File.symlink?(rule_link)
+    sync.approve([claude, gemini, codex])
+    assert_match(/^@~\/\.tesseract_rule\.md$/, File.read(claude))
+    assert_includes File.read(gemini).lines, "@[tesseract_rule](#{rule_link})\n"
+    [claude, gemini].each do |file|
+      refute_includes File.read(file), '- be kind'
+      assert_includes File.read(file), "請先讀取 `#{rule_link}`"
+    end
+    assert_includes File.read(codex), '- be kind'
+    assert_equal "# Global\n- be kind\n", File.read(rule_link)
+  end
+
+  def test_new_rules_need_no_change_to_the_local_file
+    sync.approve([claude])
+    before = File.read(claude)
+    write("#{@vault}/_global/rule.md", "# Global\n- be brave\n")
+    assert_equal :synced, state(sync.sync, claude)
+    assert_equal before, File.read(claude)
+    assert_includes File.read(rule_link), '- be brave'
+  end
+
+  def test_missing_or_dead_link_is_repaired
+    sync.approve([claude])
+    before = File.read(claude)
+    File.unlink(rule_link)
+    assert_equal :updated, state(sync.sync, claude)
+    assert_equal "# Global\n- be kind\n", File.read(rule_link)
+
+    File.unlink(rule_link)
+    File.symlink("#{@home}/gone/_global/rule.md", rule_link)
+    assert_equal :updated, state(sync.sync, claude)
+    assert_equal "# Global\n- be kind\n", File.read(rule_link)
+    assert_equal before, File.read(claude)
+    assert_equal :synced, state(sync.sync, claude)
+  end
+
+  def test_checking_or_denying_creates_no_link
+    sync.status
+    sync.deny([claude])
+    sync.sync
+    refute File.symlink?(rule_link)
+  end
+end
+
 class TestRuleSyncProtection < RuleSyncTestCase
   def test_hand_edited_block_is_not_overwritten_unless_asked
-    sync.approve([claude])
-    edited = File.read(claude).sub('- be kind', '- my edit')
-    File.write(claude, edited)
-    assert_equal :conflict, state(sync.sync, claude)
-    assert_equal edited, File.read(claude)
+    sync.approve([codex])
+    edited = File.read(codex).sub('- be kind', '- my edit')
+    File.write(codex, edited)
+    assert_equal :conflict, state(sync.sync, codex)
+    assert_equal edited, File.read(codex)
 
-    assert_equal :updated, state(sync.overwrite([claude]), claude)
-    assert_includes File.read(claude), '- be kind'
+    assert_equal :updated, state(sync.overwrite([codex]), codex)
+    assert_includes File.read(codex), '- be kind'
     assert(backups.any? { |file| File.read(file) == edited })
   end
 
@@ -145,10 +194,10 @@ class TestRuleSyncProtection < RuleSyncTestCase
 
   def test_rules_mentioning_the_markers_do_not_break_the_block
     write("#{@vault}/_global/rule.md", "# G\nuse <!-- tesseract-rule-end --> and \\0 \\1\n")
-    sync.approve([claude])
-    assert_equal :synced, state(sync.sync, claude)
-    assert_equal 1, File.read(claude).scan('<!-- tesseract-rule-end -->').size
-    assert_includes File.read(claude), '\\0 \\1'
+    sync.approve([codex])
+    assert_equal :synced, state(sync.sync, codex)
+    assert_equal 1, File.read(codex).scan('<!-- tesseract-rule-end -->').size
+    assert_includes File.read(codex), '\\0 \\1'
   end
 
   def test_untouched_template_never_replaces_synced_rules
@@ -168,7 +217,7 @@ class TestRuleSyncProtection < RuleSyncTestCase
     sync.approve([claude])
     assert_equal dotfile, File.readlink(claude)
     assert File.read(dotfile).start_with?("# dotfiles\n")
-    assert_includes File.read(dotfile), '- be kind'
+    assert_includes File.read(dotfile), '@~/.tesseract_rule.md'
   end
 
   def test_non_utf8_file_is_left_alone
@@ -200,27 +249,60 @@ class TestRuleSyncMigration < RuleSyncTestCase
     File.symlink("#{@vault}/_global/rule.md", @link)
   end
 
-  def test_include_line_becomes_a_block_and_unused_link_is_removed
+  def test_old_include_lines_move_into_the_block
     write(claude, "# Mine\n\n@~/.tesseract_rule.md\n\n# After\n")
     config = write("#{@home}/.gemini/config/GEMINI.md", "# Agy\n@[tesseract_rule](#{@link})\n")
-    sync.approve([claude])
-    assert File.symlink?(@link), 'still used by the Antigravity file'
-    sync.approve([gemini])
+    sync.approve([claude, gemini])
 
     text = File.read(claude)
     assert text.start_with?("# Mine\n\n<!-- tesseract-rule-start hash=")
     assert text.end_with?("<!-- tesseract-rule-end -->\n\n# After\n")
-    refute_includes text, '@~/.tesseract_rule.md'
-    assert_equal "# Agy\n", File.read(config)
-    refute File.symlink?(@link)
-    assert_includes File.read("#{@vault}/_global/rule.md"), '- be kind'
+    assert_equal 1, text.scan(/^@~/).size
+    assert_equal "# Agy\n", File.read(config), 'agy would load the rules twice'
+    assert_equal "# Global\n- be kind\n", File.read(@link)
   end
 
-  def test_users_own_file_with_that_name_is_kept
+  # What the previous version wrote on machines that already ran `tesseract upgrade`.
+  def test_full_copy_becomes_a_reference_without_asking_again
+    File.unlink(@link)
+    sync.approve([claude])
+    copy = "> old header\n\n# Global\n- be kind"
+    hash = Digest::SHA256.hexdigest(copy)[0, 16]
+    write(claude, "# Mine\n\n<!-- tesseract-rule-start hash=#{hash} -->\n#{copy}\n<!-- tesseract-rule-end -->\n\n# After\n")
+    File.unlink(@link)
+
+    assert_equal :updated, state(sync.sync, claude)
+    text = File.read(claude)
+    refute_includes text, '- be kind'
+    assert_match(/^@~\/\.tesseract_rule\.md$/, text)
+    assert text.start_with?("# Mine\n\n<!--")
+    assert text.end_with?("-->\n\n# After\n")
+    assert_equal "# Global\n- be kind\n", File.read(@link)
+  end
+
+  def test_unused_link_is_removed
+    sync.sync
+    refute File.symlink?(@link)
+  end
+
+  def test_users_own_file_with_that_name_stops_the_sync_and_asks_them_to_check
+    write(claude, "# Mine\n")
+    sync.approve([claude])
+    approved = File.read(claude)
     File.unlink(@link)
     write(@link, 'my own')
-    sync.approve(['all'])
+
+    [sync.sync, sync.approve([claude, gemini]), sync.overwrite([claude])].each do |results|
+      entry = results.find { |result| result[:target].path.to_s == claude }
+      assert_equal :conflict, entry[:state]
+      assert_includes entry[:message], @link
+      assert_includes entry[:message], '請檢查'
+    end
+    assert_includes sync.notice(sync.sync), @link
     assert_equal 'my own', File.read(@link)
+    assert_equal approved, File.read(claude)
+    refute File.exist?(gemini)
+    assert_equal :updated, state(sync.approve([codex]), codex), 'tools that get a copy do not need the link'
   end
 
   def test_file_linked_straight_into_the_vault_becomes_a_real_file
@@ -356,15 +438,16 @@ class TestRuleSyncOverMCP < RuleSyncTestCase
   end
 
   def test_pending_files_are_announced_first_then_updated_on_next_start
+    codex
     with_server do |instructions|
       assert instructions.start_with?('# Tesseract Rule Sync Notice')
-      assert_includes instructions, claude
-      refute File.exist?(claude)
-      assert_includes call('tools/call', approve(claude)).to_s, '已更新'
+      assert_includes instructions, codex
+      refute File.exist?(codex)
+      assert_includes call('tools/call', approve(codex)).to_s, '已更新'
     end
     write("#{@vault}/_global/rule.md", "# Global\n- from another device\n")
     with_server { |instructions| assert_includes instructions, 'just refreshed' }
-    assert_includes File.read(claude), '- from another device'
+    assert_includes File.read(codex), '- from another device'
   end
 
   def test_saving_a_rule_updates_approved_files_at_once
@@ -423,10 +506,10 @@ class TestRuleSyncCLI < RuleSyncTestCase
   end
 
   def test_saving_a_rule_from_the_terminal_backs_up_and_syncs
-    sync.approve([claude])
+    sync.approve([codex])
     out, status = run_cli('save', 'rule', '-d', 'global', '-s', 's', '-c', "# Global\n- be bold\n")
     assert status.success?, out
-    assert_includes File.read(claude), '- be bold'
+    assert_includes File.read(codex), '- be bold'
     assert(backups.any? { |file| File.read(file) == "# Global\n- be kind\n" })
   end
 

@@ -8,15 +8,18 @@ require 'time'
 require_relative 'safe_file'
 
 module Tesseract
-  # Copies the rules kept in the vault (the single source of truth) into the rule files each AI
-  # tool reads on this machine. Only the marked Tesseract block is ever touched, and a file is
-  # written only after the user approved that file once on this machine.
+  # Brings the rules kept in the vault (the single source of truth) into the rule files each AI
+  # tool reads on this machine. Tools that load `@file` lines get one line pointing at the vault;
+  # the others get a copy. Only the marked Tesseract block is ever touched, and a file is written
+  # only after the user approved that file once on this machine.
   class RuleSync
     START_PREFIX = '<!-- tesseract-rule-start'
     END_MARKER = '<!-- tesseract-rule-end -->'
     BLOCK = /<!-- tesseract-rule-start(?: hash=(\h+))? -->\n?(.*?)\n?<!-- tesseract-rule-end -->/m
-    LEGACY_INCLUDE = /^@(?:~\/\.tesseract_rule\.md|\[tesseract_rule\]\([^)\n]+\))[ \t]*$/
+    INCLUDE_LINE = /^@(?:~\/\.tesseract_rule\.md|\[tesseract_rule\]\([^)\n]+\))[ \t]*$/
     AGENTS_IMPORT = %r{^@(?:\./)?AGENTS\.md[ \t]*$}
+    # One short link per machine: the real vault path contains spaces, which `@file` lines may not accept.
+    RULE_LINK = '.tesseract_rule.md'
     # Antigravity truncates a rule file beyond this size.
     SIZE_WARNING_BYTES = 24_000
 
@@ -76,7 +79,7 @@ module Tesseract
         results = status(requested: requested).map do |entry|
           entry[:state] == :stale ? apply(entry[:target]) : entry
         end
-        remove_unused_legacy_link
+        remove_unused_rule_link
         results
       end
     end
@@ -91,7 +94,7 @@ module Tesseract
           record(target, 'approved') if result[:state] == :updated || result[:state] == :synced
           result
         end
-        remove_unused_legacy_link
+        remove_unused_rule_link
         results
       end
     end
@@ -156,7 +159,7 @@ module Tesseract
 
       if updated.any?
         lines << 'Rules were just refreshed from the vault. You may have loaded the old version: re-read ' \
-                 "#{updated.map { |r| r[:target].path }.join(', ')} before working."
+                 "#{updated.map { |r| include_line(r[:target]) ? rule_link : r[:target].path }.uniq.join(', ')} before working."
       end
       if pending.any?
         lines << 'These rule files need the user\'s one-time approval. Ask the user in plain words, then call ' \
@@ -346,21 +349,28 @@ module Tesseract
       plan = plan(target, force: force)
       return { target: target, state: plan[:state], message: plan[:message] } unless plan[:state] == :stale
 
+      point_rule_link_at_vault if include_line(target)
       if plan[:replace_link]
         target.path.unlink
         backup = SafeFile.write(target.path, plan[:content], expected: nil)
-      else
+      elsif plan[:content] != plan[:before]
         backup = SafeFile.write(target.path, plan[:content], expected: plan[:before])
       end
       remove_legacy_gemini_include if target.key == 'global-gemini'
       keep_out_of_git(target.path) if target.key == 'claude-local'
 
-      { target: target, state: :updated, backup: backup, message: size_warning(target, plan[:content]) }
+      { target: target, state: :updated, backup: backup, message: size_warning(target, plan[:content], plan[:rules]) }
     rescue StandardError => e
       { target: target, state: :error, message: e.message }
     end
 
     def plan(target, force: false)
+      if include_line(target) && rule_link_taken?
+        return { state: :conflict,
+                 message: "#{rule_link} 已存在，但不是 Tesseract 建立的連結，因此未寫入。" \
+                          '請檢查該檔案，移走或改名後再執行 tesseract sync-rules' }
+      end
+
       rules = rules_for(target)
       replace_link = target.path.symlink? && target.path.exist? && inside_vault?(target.path.realpath)
       if replace_link && target.scope == :project
@@ -391,17 +401,20 @@ module Tesseract
 
       rendered = "#{START_PREFIX} hash=#{digest(body)} -->\n#{body}\n#{END_MARKER}"
       content = place(text, block, rendered, target)
-      return { state: :synced } if content == text && !replace_link
+      link_ready = include_line(target).nil? || rule_link_ready?
+      return { state: :synced } if content == text && !replace_link && link_ready
 
-      { state: :stale, content: content, before: before, replace_link: replace_link }
+      { state: :stale, content: content, before: before, replace_link: replace_link, rules: rules }
     end
 
     def place(text, block, rendered, target)
       if block
-        result = text.sub(BLOCK) { rendered }
-        return target.scope == :global ? result.gsub(/#{LEGACY_INCLUDE.source}\n?/, '') : result
+        around = [block.pre_match, block.post_match]
+        # A line left over from before the marked block would load the rules twice.
+        around.map! { |part| part.gsub(/#{INCLUDE_LINE.source}\n?/, '') } if target.scope == :global
+        return around.join(rendered)
       end
-      return text.sub(LEGACY_INCLUDE) { rendered } if target.scope == :global && text.match?(LEGACY_INCLUDE)
+      return text.sub(INCLUDE_LINE) { rendered } if target.scope == :global && text.match?(INCLUDE_LINE)
       return "#{rendered}\n" if text.empty?
 
       "#{text}#{text.end_with?("\n") ? "\n" : "\n\n"}#{rendered}\n"
@@ -421,6 +434,8 @@ module Tesseract
     end
 
     def body_for(target, rules, text)
+      return include_body(target) if include_line(target)
+
       if target.scope == :global
         return <<~MARKDOWN.strip
           > 由 Tesseract 自動同步，請勿直接修改此區塊；正本為知識庫的 `_global/rule.md`。
@@ -438,6 +453,26 @@ module Tesseract
       parts << project_guide(target.source)
       parts << rules if rules
       parts.join("\n\n")
+    end
+
+    def include_body(target)
+      <<~MARKDOWN.strip
+        > 由 Tesseract 自動管理，請勿直接修改此區塊；規則正本為知識庫的 `_global/rule.md`。
+        > 若與本檔其他內容或專案規則衝突，以其他內容與專案規則為準。
+
+        #{include_line(target)}
+
+        若上面引用的規則沒有載入，開始工作前請先讀取 `#{rule_link}`；讀不到時，改呼叫 `tesseract_read_knowledge(topic: "rule", domain: "global")`。
+      MARKDOWN
+    end
+
+    # The line this tool expands by itself at startup, or nil when it needs a copy of the rules.
+    def include_line(target)
+      case target.key
+      when 'global-claude' then "@~/#{RULE_LINK}"
+      # Antigravity does not expand `@~/`; it needs this form with an absolute path.
+      when 'global-gemini' then "@[tesseract_rule](#{rule_link})"
+      end
     end
 
     # With only a CLAUDE.local.md present, Claude Code would stop reading AGENTS.md.
@@ -464,33 +499,63 @@ module Tesseract
       MARKDOWN
     end
 
-    def size_warning(target, content)
-      return nil if target.path.basename.to_s.start_with?('CLAUDE') || content.bytesize <= SIZE_WARNING_BYTES
+    def size_warning(target, content, rules)
+      size = content.bytesize + (include_line(target) ? rules.bytesize : 0)
+      return nil if target.path.basename.to_s.start_with?('CLAUDE') || size <= SIZE_WARNING_BYTES
 
-      "檔案共 #{content.bytesize} bytes，超過 Antigravity 的 #{SIZE_WARNING_BYTES} bytes 上限，超出部分可能不會被讀取"
+      "規則共 #{size} bytes，超過 Antigravity 的 #{SIZE_WARNING_BYTES} bytes 上限，超出部分可能不會被讀取"
     end
 
-    # --- migration from the symlink + include setup --------------------------------------------
+    # --- the link that `@file` lines point at --------------------------------------------------
 
+    def rule_link
+      home(RULE_LINK)
+    end
+
+    def rule_link_target
+      real_vault.join('_global/rule.md').to_s
+    end
+
+    def tesseract_rule_link?
+      rule_link.symlink? && rule_link.readlink.to_s.end_with?('/_global/rule.md')
+    end
+
+    # Something of the user's own sits under that name: they have to look at it, it is never replaced.
+    def rule_link_taken?
+      !tesseract_rule_link? && (rule_link.symlink? || rule_link.exist?)
+    end
+
+    def rule_link_ready?
+      rule_link.symlink? && rule_link.readlink.to_s == rule_link_target
+    end
+
+    def point_rule_link_at_vault
+      return if rule_link_ready?
+
+      temp = home("#{RULE_LINK}-#{Process.pid}")
+      File.symlink(rule_link_target, temp.to_s)
+      File.rename(temp.to_s, rule_link.to_s)
+    end
+
+    # Removes the link only if it is the one Tesseract made and nothing uses it.
+    def remove_unused_rule_link
+      return unless tesseract_rule_link?
+
+      users = %w[.claude/CLAUDE.md .gemini/GEMINI.md .gemini/config/GEMINI.md].map { |path| home(path) }
+      return if users.any? { |file| file.file? && SafeFile.read(file).match?(INCLUDE_LINE) }
+
+      rule_link.unlink
+    end
+
+    # Antigravity reads ~/.gemini/GEMINI.md too, so the line in its older file would load the rules twice.
     def remove_legacy_gemini_include
       file = home('.gemini/config/GEMINI.md')
       return unless file.file?
       return file.unlink if file.symlink? && inside_vault?(file.realpath)
 
       text = SafeFile.read(file)
-      cleaned = text.gsub(/#{LEGACY_INCLUDE.source}\n?/, '')
+      cleaned = text.gsub(/#{INCLUDE_LINE.source}\n?/, '')
       SafeFile.write(file, cleaned, expected: text) unless cleaned == text
-    end
-
-    # Removes ~/.tesseract_rule.md only if it is the link Tesseract made and nothing uses it.
-    def remove_unused_legacy_link
-      link = home('.tesseract_rule.md')
-      return unless link.symlink? && link.readlink.to_s.end_with?('/_global/rule.md')
-
-      users = %w[.claude/CLAUDE.md .gemini/GEMINI.md .gemini/config/GEMINI.md].map { |path| home(path) }
-      return if users.any? { |file| file.file? && SafeFile.read(file).match?(LEGACY_INCLUDE) }
-
-      link.unlink
     end
 
     # .git/info/exclude is local to this clone, so the shared .gitignore stays untouched.

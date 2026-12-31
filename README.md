@@ -256,17 +256,21 @@ tesseract link
 
 ### 規則同步 (`rule.md` → 各家 AI 的規則檔)
 
-規則的正本只有一份，放在知識庫；Tesseract 負責把它更新到每台電腦上各家 AI 會讀的檔案。
+規則的正本只有一份，放在知識庫。能自動載入引用檔案的 AI 工具，本機規則檔只放一行引用；其餘才由 Tesseract 寫入全文並自動更新。
 
-| 規則正本 | 本機檔案 | 讀取者 |
-| :--- | :--- | :--- |
-| `_global/rule.md` | `~/.claude/CLAUDE.md` | Claude Code |
-| `_global/rule.md` | `~/.gemini/GEMINI.md` | Antigravity、Gemini CLI |
-| `_global/rule.md` | `~/.codex/AGENTS.md` | Codex |
-| `<domain>/rule.md` | `<專案>/AGENTS.md` | 各家 AI |
-| `<domain>/rule.md` | `<專案>/CLAUDE.local.md`（不進 git） | Claude Code；專案已有 `CLAUDE.md`，或不想寫入 `AGENTS.md` 時使用 |
+| 規則正本 | 本機檔案 | 讀取者 | 寫入內容 |
+| :--- | :--- | :--- | :--- |
+| `_global/rule.md` | `~/.claude/CLAUDE.md` | Claude Code | 引用 `@~/.tesseract_rule.md` |
+| `_global/rule.md` | `~/.gemini/GEMINI.md` | Antigravity、Gemini CLI | 引用 `@[tesseract_rule](<家目錄>/.tesseract_rule.md)` |
+| `_global/rule.md` | `~/.codex/AGENTS.md` | Codex | 全文 |
+| `<domain>/rule.md` | `<專案>/AGENTS.md` | 各家 AI | 全文 |
+| `<domain>/rule.md` | `<專案>/CLAUDE.local.md`（不進 git） | Claude Code；專案已有 `CLAUDE.md`，或不想寫入 `AGENTS.md` 時使用 | 全文 |
 
-**更新時機**：MCP 啟動時、透過 MCP 或 `tesseract save rule` 更新規則後，以及執行 `tesseract upgrade` 或 `tesseract sync-rules` 時。
+`~/.tesseract_rule.md` 是指向知識庫 `_global/rule.md` 的連結，由 Tesseract 建立與修復，讓引用不必寫出含空白的 iCloud 路徑。若該檔名已被其他檔案使用，Tesseract 會停下來請您檢查，不會覆蓋。
+
+引用沒有載入時有兩層備援：規則檔內會請 AI 自行讀取該檔案，MCP 啟動時也會再提醒一次。
+
+**更新時機**：引用的規則在開新對話時就會讀到最新版；寫入全文的檔案則在 MCP 啟動時、透過 MCP 或 `tesseract save rule` 更新規則後，以及執行 `tesseract upgrade` 或 `tesseract sync-rules` 時更新。
 
 **保護原則**：
 - 每個檔案第一次寫入前都會詢問，同意後自動更新。決定只存在本機的 `~/.tesseract/rule-sync.json`。
@@ -282,7 +286,7 @@ tesseract sync-rules --deny AGENTS.md                  # 不寫入，之後不�
 tesseract sync-rules --overwrite AGENTS.md             # 以知識庫版本取代手動修改過的區塊
 ```
 
-> AI 工具可能在 MCP 更新完成前就讀取了規則檔，因此其他裝置的改動有時要到下一個對話才會生效。
+> 使用全文的 AI 工具可能在 MCP 更新完成前就讀取了規則檔，因此其他裝置的改動有時要到下一個對話才會生效。
 
 ---
 
