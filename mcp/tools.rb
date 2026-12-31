@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'json'
+require_relative 'rule_sync'
 
 module Tesseract
   module Tools
@@ -124,14 +125,26 @@ module Tesseract
       },
       {
         name: 'tesseract_sync_project_rules',
-        description: 'Synchronize project-level AI config files (default: consolidates to universal AGENTS.md, migrating custom rules from legacy CLAUDE.md, GEMINI.md, .cursorrules, .windsurfrules) with safe pointer to tesseract/rule.md.',
+        description: 'Copy the rules kept in the Tesseract vault into the rule files AI tools read on this machine (global and current project). ' \
+                     'Only the marked Tesseract block is changed. "sync" updates files the user already approved and lists the ones still waiting for approval. ' \
+                     'CRITICAL: use "approve", "deny" or "overwrite" only after the user explicitly said so for those exact files in this conversation.',
         inputSchema: {
           type: 'object',
           properties: {
+            action: {
+              type: 'string',
+              enum: %w[sync status approve deny overwrite],
+              description: '"sync" (default), "status" (read-only), "approve"/"deny" (record the user\'s decision for paths), "overwrite" (replace a block the user edited by hand; a backup is kept).'
+            },
+            paths: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Files the decision applies to, exactly as listed by "status". Required for approve, deny and overwrite.'
+            },
             targets: {
               type: 'array',
               items: { type: 'string' },
-              description: 'AI targets to sync: "agents", "claude", "gemini", "cursor", "windsurf", or "all" (defaults to consolidating into universal AGENTS.md and removing legacy tool-specific files). Defaults to ["all"].'
+              description: 'Optional extra project files to offer: "claude" (CLAUDE.md), "gemini" (GEMINI.md), "cursor" (.cursorrules), "windsurf" (.windsurfrules).'
             },
             project_path: {
               type: 'string',
@@ -187,7 +200,9 @@ module Tesseract
       }
     ].freeze
 
-    def self.handle_tool_call(store, name, arguments)
+    # `confirm` asks the user directly and returns :approve, :deny or :cancel. It is nil when the
+    # client cannot show such a question; the AI then has to ask in the conversation.
+    def self.handle_tool_call(store, name, arguments, confirm: nil)
       args = arguments || {}
 
       case name
@@ -214,6 +229,10 @@ module Tesseract
         # Ensure summary fallback if client omitted it
         summary ||= (content.lines.find { |l| l.strip.start_with?('#') }&.sub(/^#+\s*/, '')&.strip || "Updated #{topic}")
 
+        is_rule = topic.to_s.strip.sub(/\.md\z/, '') == 'rule'
+        # Saving without append replaces the whole rule file, so keep the previous version.
+        SafeFile.backup(store.resolve_domain_dir(domain).join('rule.md').to_s) if is_rule
+
         result = store.save_topic(
           topic: topic,
           content: content,
@@ -222,7 +241,9 @@ module Tesseract
           tags: tags,
           append: append
         )
-        format_text(result[:message])
+        message = result[:message]
+        message += "\n\n#{sync_report(store)}" if is_rule
+        format_text(message)
 
       when 'tesseract_search_knowledge'
         query = args['query']
@@ -277,9 +298,14 @@ module Tesseract
         format_text(res[:message])
 
       when 'tesseract_sync_project_rules'
-        targets = args['targets'] || ['all']
-        project_path = args['project_path']
-        res = sync_project_rules(store, targets: targets, project_path: project_path)
+        res = sync_project_rules(
+          store,
+          action: args['action'] || 'sync',
+          paths: args['paths'] || [],
+          targets: args['targets'] || [],
+          project_path: args['project_path'],
+          confirm: confirm
+        )
         format_text(res[:message])
 
       when 'tesseract_hyperfold'
@@ -300,6 +326,7 @@ module Tesseract
           if rule_res[:success]
             dup_msg = rule_res[:duplicate] ? ' (already existed)' : ''
             reports << "✦ Rule committed to #{File.basename(rule_res[:path])}#{dup_msg}: \"#{rule_res[:rule]}\""
+            reports << sync_report(store)
           else
             reports << "⚠ Failed to commit rule: #{rule_res[:error]}"
           end
@@ -354,110 +381,45 @@ module Tesseract
       format_text("Tesseract Tool Error: #{e.message}")
     end
 
-    AI_TARGET_FILES = {
-      'agents' => 'AGENTS.md',
-      'claude' => 'CLAUDE.md',
-      'gemini' => 'GEMINI.md',
-      'cursor' => '.cursorrules',
-      'windsurf' => '.windsurfrules'
-    }.freeze
+    def self.sync_project_rules(store, action: 'sync', paths: [], targets: [], project_path: nil, confirm: nil)
+      sync = RuleSync.new(store, project_path: project_path)
+      requested = Array(targets).map { |t| t.to_s.downcase } & RuleSync::EXTRA_PROJECT_FILES.keys
+      paths = Array(paths)
+      raise ArgumentError, 'paths is required for this action' if %w[approve deny overwrite].include?(action) && paths.empty?
 
-    DEFAULT_PRIMARY_TARGETS = %w[agents].freeze
-
-    def self.sync_project_rules(store, targets: ['all'], project_path: nil)
-      proj_path = Pathname.new(project_path || store.cwd)
-      proj_store = project_path ? Store.new(domains_root: store.domains_root, cwd: proj_path) : store
-
-      # Ensure the active domain has rule.md
-      domain_dir = proj_store.resolve_domain_dir('auto')
-      domain_name = (domain_dir == proj_store.global_dir) ? '_global' : domain_dir.basename.to_s
-      proj_store.ensure_rule_file(domain_dir, domain_name) if proj_store.respond_to?(:ensure_rule_file)
-
-      target_domain = (domain_name == '_global') ? 'global' : domain_name
-      rule_rel_path = 'tesseract/rule.md'
-      marker_start = '<!-- tesseract-rule-start -->'
-      marker_end = '<!-- tesseract-rule-end -->'
-      snippet = <<~MARKDOWN.strip
-        #{marker_start}
-        ## Tesseract 專案知識庫與即時沉澱規範
-        本專案與個人的 Tesseract 知識庫連動（專屬 Domain：`#{target_domain}`），請遵循以下規範：
-        1. **任務開始前**：若涉及架構決策或專案規範，先閱讀 `#{rule_rel_path}` 或呼叫 `tesseract_read_knowledge(topic: "rule", domain: "#{target_domain}")`（或終端執行 `tesseract read rule -d #{target_domain}`）。
-        2. **結案前主動知識沉澱 (Proactive Knowledge Retention)**：
-           每次完成實質任務或除錯後，在回覆使用者前**必須自我檢查**：
-           - 是否解決了未記錄的重大 Bug、相依性衝突或踩坑解法？ ➔ 立即記錄至 `troubleshooting` 主題（請傳入 `append: true` 或先讀取既有內容再追加，避免覆蓋歷史紀錄）
-           - 是否確立了重要架構決策或技術約定？ ➔ 立即記錄至 `adr-<name>` 主題
-           - 記錄應側重於「為什麼這樣做 (Why)」，而非只是陳列程式碼。
-        3. **雙軌通道與透明審查原則 (Dual-Channel & Transparency)**：
-           - **本地優先 (MCP)**：呼叫 `tesseract_save_knowledge`（**務必明確傳入 `domain: "#{target_domain}"`**，避免省略時因 GUI 宿主工作目錄不同而誤寫入 `_global`；僅跨專案通用規範才存至 `"global"`）。呼叫前先在對話中簡述內容，並提供具體 `summary` 供審批確認。
-           - **行動端 / 遠端 Fallback (CLI or File)**：若處於無法呼叫 local MCP 的環境（例如手機版 Gemini Spark 操作），改由終端執行純 Ruby CLI：
-             `tesseract save <topic> -d #{target_domain} -s "摘要" -c "Markdown 內容"`
-             或直接編輯專案內的 `tesseract/<topic>.md` 與 `tesseract/index.md`，確保知識沉澱不中斷。
-        #{marker_end}
-      MARKDOWN
-
-      raw_targets = Array(targets).flatten.map(&:to_s).map(&:downcase)
-      default_mode = raw_targets.empty? || raw_targets.include?('all')
-
-      selected = if default_mode
-                   DEFAULT_PRIMARY_TARGETS
-                 else
-                   raw_targets & AI_TARGET_FILES.keys
-                 end
-
-      synced = []
-      migrated_blocks = []
-
-      # In default mode, inspect existing legacy/tool-specific files (CLAUDE.md, GEMINI.md, .cursorrules, .windsurfrules):
-      # - Extract any custom user instructions outside the marker block to migrate into AGENTS.md
-      # - Remove the legacy files so the project root stays clean with only AGENTS.md
-      if default_mode
-        (AI_TARGET_FILES.keys - DEFAULT_PRIMARY_TARGETS).each do |key|
-          filename = AI_TARGET_FILES[key]
-          file_path = proj_path.join(filename)
-          next unless file_path.file?
-
-          content = file_path.read(encoding: 'UTF-8')
-          remaining = content.sub(/#{Regexp.escape(marker_start)}.*?#{Regexp.escape(marker_end)}/m, '').strip
-          file_path.unlink
-          if remaining.empty?
-            synced << "#{filename} (removed redundant file; superseded by AGENTS.md)"
-          else
-            migrated_blocks << remaining
-            synced << "#{filename} (migrated custom rules to AGENTS.md and removed)"
-          end
+      if %w[approve overwrite].include?(action) && confirm
+        files = sync.select_targets(paths, requested)
+        case confirm.call("Tesseract 要更新以下規則檔（只更新 Tesseract 區塊，修改前會先備份）：\n" \
+                          "#{files.map { |t| "- #{t.path}#{'（會進 git，團隊成員看得到）' if t.shared}" }.join("\n")}")
+        when :deny then action = 'deny'
+        when :cancel then return { success: false, results: [], message: '使用者尚未決定，未修改任何檔案。' }
         end
       end
 
-      selected.each do |key|
-        filename = AI_TARGET_FILES[key]
-        file_path = proj_path.join(filename)
+      results = case action
+                when 'sync' then sync.sync(requested: requested)
+                when 'status' then sync.status(requested: requested)
+                when 'approve' then sync.approve(paths, requested: requested)
+                when 'deny' then sync.deny(paths, requested: requested)
+                when 'overwrite' then sync.overwrite(paths, requested: requested)
+                else raise ArgumentError, "Unknown action: #{action}"
+                end
 
-        if file_path.file?
-          content = file_path.read(encoding: 'UTF-8')
-          if key == 'agents' && migrated_blocks.any?
-            extra = migrated_blocks.reject { |b| content.include?(b) }.join("\n\n")
-            content = "#{extra}\n\n#{content}" unless extra.empty?
-          end
-          new_content = if content.include?(marker_start) && content.include?(marker_end)
-                          content.sub(/#{Regexp.escape(marker_start)}.*?#{Regexp.escape(marker_end)}/m, snippet)
-                        else
-                          "#{content.rstrip}\n\n#{snippet}\n"
-                        end
-          file_path.write(new_content, encoding: 'UTF-8')
-          synced << "#{filename} (updated)"
-        else
-          prefix = (key == 'agents' && migrated_blocks.any?) ? "#{migrated_blocks.join("\n\n")}\n\n" : ''
-          file_path.write("#{prefix}#{snippet}\n", encoding: 'UTF-8')
-          synced << "#{filename} (created)"
-        end
-      end
-
+      lines = results.map { |entry| "- #{RuleSync.describe(entry)}" }
+      lines << "- ⚠ 專案連結已失效，專案規則未同步：#{sync.broken_link}" if sync.broken_link
+      lines << '- 目前目錄尚未連結知識庫，只處理全域規則（可執行 tesseract link）' unless sync.project_root
       {
-        success: true,
-        project_path: proj_path.to_s,
-        synced: synced,
-        message: "Successfully synchronized Tesseract rule pointers in #{proj_path}:\n" + synced.map { |s| "  - #{s}" }.join("\n")
+        success: results.none? { |entry| %i[error conflict].include?(entry[:state]) },
+        results: results,
+        message: "Tesseract 規則同步：\n#{lines.join("\n")}"
       }
+    end
+
+    # The vault write already succeeded, so a sync problem is reported rather than raised.
+    def self.sync_report(store)
+      sync_project_rules(store)[:message]
+    rescue StandardError => e
+      "⚠ 規則已存入知識庫，但本機同步失敗：#{e.message}"
     end
 
     def self.format_text(text)

@@ -3,6 +3,7 @@
 require_relative 'store'
 require_relative 'server'
 require_relative 'installer'
+require_relative 'rule_sync'
 require 'pathname'
 require 'fileutils'
 require 'optparse'
@@ -225,9 +226,7 @@ module Tesseract
       # 確保 domain 內有 rule.md
       @store.ensure_rule_file(domain_dir, domain_name) if @store.respond_to?(:ensure_rule_file)
 
-      # 自動同步專案 AI 設定檔 (CLAUDE.md, .cursorrules 等) 指針
-      require_relative 'tools' unless defined?(Tesseract::Tools)
-      Tools.sync_project_rules(@store, targets: ['all'], project_path: project_path)
+      sync_rules(project_path: project_path)
 
       # 輸出 Git 忽略建議，不強制修改使用者的 .gitignore
       puts ''
@@ -272,6 +271,7 @@ module Tesseract
           puts "    → Domain: #{detected || target.basename} (#{target})"
         else
           puts "  ✗ 專案 Symlink 指向不存在目標：#{target}"
+          puts '    可執行 tesseract upgrade 修復'
         end
       elsif detected
         puts "  ○ 偵測到匹配 Domain：#{detected}（但當前目錄尚未建立 tesseract/ symlink，可執行 tesseract init 或 tesseract link）"
@@ -403,27 +403,7 @@ module Tesseract
 
       puts ''
       puts '── 2. 自動派發雲端 AI Skills 與全域規範 ────────'
-      rule_results = installer.install_global_rules(store)
-      rule_results.each do |res|
-        if res[:success]
-          puts "  ✓ 已連結全域規範 [_global/rule.md] 至 #{res[:target]} (#{res[:path]})"
-        else
-          puts "  ✗ 連結全域規範至 #{res[:target]} 失敗: #{res[:error]}"
-        end
-      end
-
-      skill_results = installer.install_skills(store)
-      if skill_results.empty?
-        puts '  （雲端 skills 已就緒）'
-      else
-        skill_results.each do |res|
-          if res[:success]
-            puts "  ✓ 已同步 Skill [#{res[:skill]}] 至 #{res[:target]} (#{res[:path]})"
-          else
-            puts "  ✗ 同步 Skill [#{res[:skill]}] 至 #{res[:target]} 失敗: #{res[:error]}"
-          end
-        end
-      end
+      print_skill_results(installer.install_skills(store))
 
       # 3. 專案初始化與 Symlink 連結 (核心修復：確保專案擁有 tesseract/ symlink 並指向 iCloud)
       is_project_dir = !global_only &&
@@ -448,6 +428,8 @@ module Tesseract
         end
 
         link_project_dir(@cwd, domain_dir, domain_name)
+      else
+        sync_rules(store: store)
       end
 
       puts ''
@@ -504,15 +486,21 @@ module Tesseract
           mismatch_note = path_mismatch ? " ⚠ 指向舊路徑: #{s[:command]}" : ''
           puts "  ✓ #{s[:name].ljust(26)} [已啟用] (#{s[:path]})#{mismatch_note}"
         elsif s[:detected]
-          puts "  ○ #{s[:name].ljust(26)} [未註冊] (#{s[:path]})"
+          puts "  ○ #{s[:name].ljust(26)} [未註冊] (#{s[:path]})#{" ⚠ #{s[:error]}" if s[:error]}"
         else
           puts "  — #{s[:name].ljust(26)} [未安裝/無設定檔]"
         end
       end
 
       puts ''
+      puts '── 規則同步狀態 ──────────────────────────'
+      sync = RuleSync.new(@store)
+      sync.status.each { |entry| puts "  #{RuleSync.describe(entry)}" }
+      puts "  ⚠ 專案連結已失效：#{sync.broken_link}" if sync.broken_link
+
+      puts ''
       puts '可用操作指令：'
-      puts '  tesseract upgrade              -> 升級／重新同步本機 MCP、全域規則與雲端 Skills'
+      puts '  tesseract upgrade              -> 升級／重新同步本機 MCP、規則檔與雲端 Skills'
       puts '  tesseract config mcp install   -> 自動註冊/更新 MCP 至所有偵測到的 AI 工具'
       puts '  tesseract config mcp show      -> 顯示手動設定用的 JSON 代碼'
       puts ''
@@ -533,8 +521,11 @@ module Tesseract
       puts "知識庫路徑 (Vault)：#{@store.domains_root}"
       puts ''
       cmd_mcp_install
-      puts '💡 若既有專案根目錄仍殘留舊版規則檔（如多餘的 CLAUDE.md / GEMINI.md / .cursorrules），'
-      puts '   可至該專案目錄執行：tesseract sync-rules'
+      repaired = RuleSync.new(@store).repair_link
+      puts "✓ 已修復失效的專案連結 → #{repaired}" if repaired
+      sync_rules
+      puts ''
+      puts '💡 請重新開啟 AI 工具，讓新版 MCP 生效。其他專案會在下次開啟時各自更新。'
       puts ''
     end
 
@@ -558,28 +549,57 @@ module Tesseract
 
       puts ''
       puts '── 自動派發雲端 AI Skills 與全域規範 ────────'
-      rule_results = installer.install_global_rules(@store)
-      rule_results.each do |res|
-        if res[:success]
-          puts "  ✓ 已連結全域規範 [_global/rule.md] 至 #{res[:target]} (#{res[:path]})"
+      print_skill_results(installer.install_skills(@store))
+      puts ''
+    end
+
+    def print_skill_results(results)
+      puts '  （雲端 skills 已就緒）' if results.empty?
+      results.each do |res|
+        if res[:skipped]
+          puts "  ○ 略過 Skill [#{res[:skill]}]：#{res[:note]} (#{res[:path]})"
+        elsif res[:success]
+          puts "  ✓ 已同步 Skill [#{res[:skill]}] 至 #{res[:target]} (#{res[:path]})"
         else
-          puts "  ✗ 連結全域規範至 #{res[:target]} 失敗: #{res[:error]}"
+          puts "  ✗ 同步 Skill [#{res[:skill]}] 至 #{res[:target]} 失敗: #{res[:error]}"
         end
+      end
+    end
+
+    # Updates approved rule files and, in a terminal, asks about the ones not decided yet.
+    def sync_rules(store: @store, project_path: nil, requested: [])
+      puts ''
+      puts '── 規則同步（知識庫 rule.md → 本機規則檔） ────'
+      sync = RuleSync.new(store, project_path: project_path)
+      results = sync.sync(requested: requested)
+      results.each { |entry| puts "  #{RuleSync.describe(entry)}" }
+      puts "  ⚠ 專案連結已失效，專案規則未同步：#{sync.broken_link}" if sync.broken_link
+
+      pending = results.select { |entry| entry[:state] == :pending }
+      return if pending.empty?
+
+      unless $stdin.tty?
+        puts '  尚未授權的檔案不會被修改。經使用者同意後執行：'
+        puts '    tesseract sync-rules --approve <檔案路徑>（不同意則用 --deny）'
+        return
       end
 
-      skill_results = installer.install_skills(@store)
-      if skill_results.empty?
-        puts '  （雲端 skills 已就緒）'
-      else
-        skill_results.each do |res|
-          if res[:success]
-            puts "  ✓ 已同步 Skill [#{res[:skill]}] 至 #{res[:target]} (#{res[:path]})"
-          else
-            puts "  ✗ 同步 Skill [#{res[:skill]}] 至 #{res[:target]} 失敗: #{res[:error]}"
-          end
-        end
+      pending.each do |entry|
+        target = entry[:target]
+        # An earlier answer can make a file unnecessary (AGENTS.md vs CLAUDE.local.md).
+        next unless sync.targets(requested: requested).any? { |t| t.path == target.path }
+
+        note = target.shared ? '（會進 git，團隊成員看得到）' : ''
+        answer = ask("  允許寫入 #{target.path} 並在之後自動更新嗎？#{note}[y=允許 / n=不再詢問 / Enter=下次再說] ", default: '')
+        decided = case answer
+                  when /\A[Yy]/ then sync.approve([target.path.to_s], requested: requested)
+                  when /\A[Nn]/ then sync.deny([target.path.to_s], requested: requested)
+                  else []
+                  end
+        decided.each { |result| puts "  #{RuleSync.describe(result)}" }
       end
-      puts ''
+    rescue StandardError => e
+      puts "  ✗ 規則同步失敗：#{e.message}"
     end
 
     def cmd_mcp_config(_args)
@@ -606,10 +626,10 @@ module Tesseract
                                 })
       puts ''
       puts '── 3. Gemini CLI (~/.gemini/settings.json) ────────────'
-      puts '在 ~/.gemini/settings.json 加入（並建議加入 contextFileName 支援 AGENTS.md）：'
+      puts '在 ~/.gemini/settings.json 加入（並建議加入 context.fileName 支援 AGENTS.md）：'
       puts ''
       puts JSON.pretty_generate({
-                                  contextFileName: %w[GEMINI.md AGENTS.md],
+                                  context: { fileName: %w[GEMINI.md AGENTS.md] },
                                   mcpServers: {
                                     tesseract: {
                                       command: mcp_bin.to_s
@@ -646,16 +666,25 @@ module Tesseract
     end
 
     def cmd_sync_rules(args)
-      require_relative 'tools' unless defined?(Tesseract::Tools)
       project_path = nil
+      action = nil
       parser = OptionParser.new do |opts|
-        opts.banner = '用法: tesseract sync-rules [targets...] [-p PATH]'
+        opts.banner = '用法: tesseract sync-rules [--approve|--deny|--overwrite 檔案...] [claude|gemini|cursor|windsurf] [-p PATH]'
         opts.on('-p', '--path PATH', '指定要同步規則的專案目錄路徑') { |v| project_path = v }
+        opts.on('--approve', '允許寫入指定檔案，之後自動更新（all = 所有不會進 git 給團隊看到的檔案）') { action = 'approve' }
+        opts.on('--deny', '不寫入指定檔案，之後不再詢問') { action = 'deny' }
+        opts.on('--overwrite', '以知識庫版本取代被手動修改過的區塊（會先備份）') { action = 'overwrite' }
       end
       parser.parse!(args)
-      targets = args.empty? ? ['all'] : args
-      res = Tools.sync_project_rules(@store, targets: targets, project_path: project_path)
+      requested = args & RuleSync::EXTRA_PROJECT_FILES.keys
+      return sync_rules(project_path: project_path, requested: requested) unless action
+
+      res = Tools.sync_project_rules(@store, action: action, paths: args, targets: requested, project_path: project_path)
       puts res[:message]
+      exit 1 unless res[:success]
+    rescue ArgumentError, OptionParser::ParseError => e
+      warn "錯誤：#{e.message}"
+      exit 1
     end
 
     def cmd_save(args)
@@ -715,6 +744,10 @@ module Tesseract
 
       summary = options[:summary] || (content.lines.find { |l| l.strip.start_with?('#') }&.sub(/^#+\s*/, '')&.strip || "Updated #{topic}")
 
+      is_rule = topic.strip.sub(/\.md\z/, '') == 'rule'
+      # Saving without --append replaces the whole rule file, so keep the previous version.
+      SafeFile.backup(@store.resolve_domain_dir(options[:domain]).join('rule.md').to_s) if is_rule
+
       res = @store.save_topic(
         topic: topic,
         content: content,
@@ -725,6 +758,7 @@ module Tesseract
       )
 
       puts res[:message]
+      sync_rules if is_rule
     end
 
     def cmd_read(args)
@@ -805,8 +839,8 @@ module Tesseract
           init [domain] [--global]     初始化知識庫並連結當前專案 (自動建立 symlink、rule.md 與同步 AI 規範)
           link [路徑] [domain]         將既有專案連結到知識 domain (建立 symlink，預設同資料夾名)
           new <名稱> [路徑]            建立專案資料夾 + iCloud 知識庫 + 連結（一步完成）
-          sync-rules [targets]         同步專案 AI 設定檔（預設收斂至單一 AGENTS.md）指向 tesseract/rule.md
-          upgrade                      拉取新版後一鍵重新對齊 MCP、全域規則 (@include) 與雲端 Skills
+          sync-rules [targets]         將知識庫 rule.md 同步至本機規則檔 (--approve / --deny / --overwrite <檔案>)
+          upgrade                      拉取新版後一鍵重新對齊 MCP、規則檔與雲端 Skills
           config                       查看與管理 Tesseract 設定 (MCP 狀態與管理)
           status                       列出當前專案、所有 domain 與已連結專案狀態
           mcp                          啟動 Tesseract MCP Server (Stdio JSON-RPC)

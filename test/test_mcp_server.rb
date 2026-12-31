@@ -332,39 +332,6 @@ class TestMCPInstaller < Minitest::Test
     end
   end
 
-  def test_install_global_rules_symlinks_global_rule
-    FileUtils.mkdir_p(File.join(@tmpdir, '.gemini'))
-    FileUtils.mkdir_p(File.join(@tmpdir, '.claude'))
-    vault_dir = File.join(@tmpdir, 'vault')
-    store = Tesseract::Store.new(domains_root: vault_dir, cwd: @tmpdir)
-
-    results = @installer.install_global_rules(store)
-    assert_equal 3, results.size
-    assert results.all? { |r| r[:success] }
-
-    tesseract_rule = File.join(@tmpdir, '.tesseract_rule.md')
-    gemini_rule = File.join(@tmpdir, '.gemini', 'config', 'GEMINI.md')
-    claude_rule = File.join(@tmpdir, '.claude', 'CLAUDE.md')
-    expected_source = File.realpath(File.join(vault_dir, '_global', 'rule.md'))
-
-    assert File.symlink?(tesseract_rule)
-    assert_equal expected_source, File.realpath(tesseract_rule)
-
-    refute File.symlink?(gemini_rule)
-    assert File.file?(gemini_rule)
-    assert_includes File.read(gemini_rule, encoding: 'UTF-8'), "@[tesseract_rule](#{tesseract_rule})"
-
-    refute File.symlink?(claude_rule)
-    assert File.file?(claude_rule)
-    assert_includes File.read(claude_rule, encoding: 'UTF-8'), '@~/.tesseract_rule.md'
-
-    # Ensure custom lines in GEMINI.md / CLAUDE.md are preserved on re-install
-    File.write(claude_rule, "# Custom Claude Settings\n\n@~/.tesseract_rule.md\n", encoding: 'UTF-8')
-    @installer.install_global_rules(store)
-    assert_includes File.read(claude_rule, encoding: 'UTF-8'), '# Custom Claude Settings'
-    assert_equal 1, File.read(claude_rule, encoding: 'UTF-8').scan('@~/.tesseract_rule.md').size
-  end
-
   def test_install_antigravity_uses_config_path_without_writing_legacy_cache
     FileUtils.mkdir_p(File.join(@tmpdir, '.gemini', 'config'))
     FileUtils.mkdir_p(File.join(@tmpdir, '.gemini', 'antigravity-cli'))
@@ -397,17 +364,11 @@ class TestMCPInstaller < Minitest::Test
     settings_data = JSON.parse(File.read(settings_path, encoding: 'UTF-8'))
     assert_equal 'GitHub', settings_data.dig('ui', 'theme')
     assert_equal @mcp_bin, settings_data.dig('mcpServers', 'tesseract', 'command')
-    assert_equal %w[GEMINI.md AGENTS.md], settings_data['contextFileName']
+    assert_equal %w[GEMINI.md AGENTS.md], settings_data.dig('context', 'fileName')
 
     skill_results = @installer.install_skills(store)
     assert skill_results.any? { |r| r[:target] == 'Gemini CLI' && r[:success] }
     assert File.symlink?(File.join(gemini_dir, 'skills', 'tesseract-hyperfold'))
-
-    rule_results = @installer.install_global_rules(store)
-    assert rule_results.any? { |r| r[:target] == 'Gemini CLI' && r[:success] }
-    gemini_cli_rule = File.join(gemini_dir, 'GEMINI.md')
-    assert File.file?(gemini_cli_rule)
-    assert_includes File.read(gemini_cli_rule, encoding: 'UTF-8'), '@~/.tesseract_rule.md'
   end
 end
 
@@ -539,65 +500,6 @@ class TestTesseractCLI < Minitest::Test
     $stdin = original
   end
 
-  def test_sync_project_rules_creates_and_updates_cleanly
-    existing_repo = File.join(@project_dir, 'rule-test-proj')
-    FileUtils.mkdir_p(existing_repo)
-
-    # Pre-populate CLAUDE.md with custom build command (should be migrated into AGENTS.md and removed)
-    claude_file = File.join(existing_repo, 'CLAUDE.md')
-    File.write(claude_file, "# Custom Project\n\n- Build: npm run build\n")
-
-    # Pre-populate a legacy pointer-only .cursorrules file (should be cleaned up in default mode)
-    legacy_cursor = File.join(existing_repo, '.cursorrules')
-    File.write(legacy_cursor, "<!-- tesseract-rule-start -->\nold pointer\n<!-- tesseract-rule-end -->\n")
-
-    store = Tesseract::Store.new(domains_root: @tmpdir, cwd: existing_repo)
-    store.create_domain('rule-test-proj')
-    File.symlink(File.join(@tmpdir, 'rule-test-proj'), File.join(existing_repo, 'tesseract'))
-
-    res = Tesseract::Tools.sync_project_rules(store, project_path: existing_repo)
-    assert res[:success]
-
-    # Verify universal AGENTS.md was created by default, migrated custom build command, and got marker block
-    agents_file = File.join(existing_repo, 'AGENTS.md')
-    assert File.file?(agents_file)
-    agents_content = File.read(agents_file)
-    assert_includes agents_content, 'npm run build'
-    assert_includes agents_content, '<!-- tesseract-rule-start -->'
-    assert_includes agents_content, 'tesseract/rule.md'
-    assert_includes agents_content, 'domain: "rule-test-proj"'
-    assert_includes agents_content, '<!-- tesseract-rule-end -->'
-
-    # Verify legacy CLAUDE.md, .cursorrules, and GEMINI.md do not clutter the project root
-    refute File.file?(claude_file)
-    refute File.file?(legacy_cursor)
-    refute File.file?(File.join(existing_repo, 'GEMINI.md'))
-
-    # Test idempotency - running sync again replaces marker block without duplicating
-    Tesseract::Tools.sync_project_rules(store, project_path: existing_repo)
-    agents_content_v2 = File.read(agents_file)
-    assert_equal 1, agents_content_v2.scan('<!-- tesseract-rule-start -->').size
-    assert_includes agents_content_v2, 'npm run build'
-  end
-
-  def test_cli_sync_rules_command
-    existing_repo = File.join(@project_dir, 'cli-sync-proj')
-    FileUtils.mkdir_p(existing_repo)
-    store = Tesseract::Store.new(domains_root: @tmpdir, cwd: existing_repo)
-    store.create_domain('cli-sync-proj')
-    File.symlink(File.join(@tmpdir, 'cli-sync-proj'), File.join(existing_repo, 'tesseract'))
-
-    out, = capture_io do
-      cli = Tesseract::CLI.new(['sync-rules', 'claude', 'cursor'], existing_repo)
-      cli.run
-    end
-
-    assert_includes out, 'Successfully synchronized'
-    assert File.file?(File.join(existing_repo, 'CLAUDE.md'))
-    assert File.file?(File.join(existing_repo, '.cursorrules'))
-    refute File.file?(File.join(existing_repo, 'GEMINI.md'))
-  end
-
   def test_cli_config_overview
     out, = capture_io do
       cli = Tesseract::CLI.new(['config'], @project_dir)
@@ -660,10 +562,10 @@ class TestTesseractCLI < Minitest::Test
     assert File.symlink?(symlink_path)
     assert_equal File.realpath(domain_dir), File.realpath(symlink_path)
 
-    # 4. Project AI rules synced (only AGENTS.md by default)
-    assert File.file?(File.join(proj, 'AGENTS.md'))
-    assert_includes File.read(File.join(proj, 'AGENTS.md')), 'tesseract/rule.md'
-    refute File.file?(File.join(proj, 'CLAUDE.md'))
+    # 4. Rule files wait for the user's approval
+    assert_includes out, '尚未授權'
+    refute File.exist?(File.join(proj, 'AGENTS.md'))
+    refute File.exist?(File.join(proj, 'CLAUDE.md'))
   end
 
   def test_cli_init_with_domain_arg
@@ -800,9 +702,11 @@ end
 class TestMCPProtocolIntegration < Minitest::Test
   def setup
     @tmpdir = Dir.mktmpdir('tesseract_mcp_proto_')
+    @fake_home = Dir.mktmpdir('tesseract_mcp_home_')
   end
 
   def teardown
+    FileUtils.remove_entry(@fake_home)
     FileUtils.remove_entry(@tmpdir) if File.exist?(@tmpdir)
   end
 
@@ -850,7 +754,7 @@ class TestMCPProtocolIntegration < Minitest::Test
     input_data = requests.map { |r| JSON.generate(r) }.join("\n") + "\n"
 
     stdout, stderr, status = Open3.capture3(
-      { 'TESSERACT_DOMAINS' => @tmpdir },
+      { 'TESSERACT_DOMAINS' => @tmpdir, 'HOME' => @fake_home },
       bin_path,
       stdin_data: input_data
     )
@@ -922,7 +826,7 @@ class TestMCPProtocolIntegration < Minitest::Test
 
     # LC_ALL=C is what makes Ruby pick US-ASCII for stdio — the condition that used to crash.
     stdout, stderr, status = Open3.capture3(
-      { 'TESSERACT_DOMAINS' => @tmpdir, 'LC_ALL' => 'C', 'LANG' => 'C' },
+      { 'TESSERACT_DOMAINS' => @tmpdir, 'HOME' => @fake_home, 'LC_ALL' => 'C', 'LANG' => 'C' },
       bin_path,
       stdin_data: input_data
     )
@@ -962,7 +866,7 @@ class TestMCPProtocolIntegration < Minitest::Test
     input_data << status_call << "\n"
 
     stdout, stderr, status = Open3.capture3(
-      { 'TESSERACT_DOMAINS' => @tmpdir, 'LC_ALL' => 'C', 'LANG' => 'C' },
+      { 'TESSERACT_DOMAINS' => @tmpdir, 'HOME' => @fake_home, 'LC_ALL' => 'C', 'LANG' => 'C' },
       bin_path,
       stdin_data: input_data.b
     )
@@ -1013,7 +917,7 @@ class TestMCPProtocolIntegration < Minitest::Test
       input_data = requests.map { |r| JSON.generate(r) }.join("\n") + "\n"
 
       stdout, stderr, status = Open3.capture3(
-        { 'TESSERACT_DOMAINS' => @tmpdir },
+        { 'TESSERACT_DOMAINS' => @tmpdir, 'HOME' => @fake_home },
         bin_path,
         stdin_data: input_data
       )
@@ -1056,7 +960,7 @@ class TestMCPProtocolIntegration < Minitest::Test
 
     input_data = "#{requests.map { |r| JSON.generate(r) }.join("\n")}\n"
     stdout, stderr, status = Open3.capture3(
-      { 'TESSERACT_DOMAINS' => @tmpdir },
+      { 'TESSERACT_DOMAINS' => @tmpdir, 'HOME' => @fake_home },
       bin_path,
       stdin_data: input_data
     )

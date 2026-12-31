@@ -19,7 +19,9 @@ module Tesseract
          - Capture key architectural decisions, resolved root causes, workarounds, or user preferences.
          - Use `tesseract_save_knowledge` to record insights autonomously.
          - **Transparency & Clarity**: Before calling `tesseract_save_knowledge`, briefly inform the user in chat what you are saving and why, and always provide a concise, descriptive `summary` parameter so the user can clearly inspect and approve it in the IDE confirmation dialog.
-         - If the user specifies or updates project-specific note-taking rules or preferences, record them in `tesseract/rule.md` (and use `tesseract_sync_project_rules` to keep project AI configs updated).
+         - If the user specifies or updates project-specific note-taking rules or preferences, save them to the `rule` topic with `append: true` (project domain, or `global` for cross-project rules). The rule files on this machine are then updated automatically.
+   - The block between `tesseract-rule-start` and `tesseract-rule-end` in local rule files is a copy: never edit it directly.
+   - Before a rule file is written for the first time, ask the user and pass their answer to `tesseract_sync_project_rules`. Never approve on their behalf.
 
       3. **Structure & Formatting**:
          - One clear topic per file (e.g. `auth-flow`, `database-conventions`, `api-design`).

@@ -16,6 +16,7 @@ require_relative 'prompts'
 require_relative 'tools'
 require 'json'
 require 'logger'
+require 'timeout'
 
 module Tesseract
   class MCPServer
@@ -24,10 +25,15 @@ module Tesseract
     SUPPORTED_PROTOCOL_VERSIONS = %w[2025-11-25 2025-06-18 2025-03-26 2024-11-05].freeze
     PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS.first
 
+    # iCloud may still be downloading the vault; do not hold up the AI tool for that.
+    RULE_SYNC_TIMEOUT = 5
+
     attr_reader :store
 
     def initialize(domains_root: nil, cwd: Dir.pwd)
       @store = Store.new(domains_root: domains_root, cwd: cwd)
+      @queued_lines = []
+      @client_asks_user = false
       self.class.force_utf8_stdio!
       # Unbuffered stderr: if the process dies (uncaught exception, SIGKILL), a buffered
       # log line would be lost and the client would only see "Connection closed".
@@ -56,7 +62,7 @@ module Tesseract
       @logger.info("Vault root: #{@store.domains_root}")
       @logger.info("Working directory: #{@store.cwd}")
 
-      $stdin.each_line do |line|
+      while (line = @queued_lines.shift || $stdin.gets)
         # Every step here — including #strip — must sit inside the rescue: a malformed or
         # mis-encoded line is a bad message, not a reason to drop the connection.
         begin
@@ -93,6 +99,9 @@ module Tesseract
       id = req['id']
       method = req['method']
       params = req['params'] || {}
+
+      # A late answer to a question we stopped waiting for
+      return if method.nil? && (req.key?('result') || req.key?('error'))
 
       # Notifications (no id)
       if id.nil?
@@ -148,6 +157,10 @@ module Tesseract
         end
       end
 
+      # An empty elicitation capability means form mode, the only one used here.
+      elicitation = params.dig('capabilities', 'elicitation')
+      @client_asks_user = elicitation.is_a?(Hash) && (elicitation.empty? || elicitation.key?('form'))
+
       requested_version = params['protocolVersion'].to_s
       negotiated_version = if SUPPORTED_PROTOCOL_VERSIONS.include?(requested_version)
                              requested_version
@@ -166,8 +179,62 @@ module Tesseract
           name: SERVER_NAME,
           version: SERVER_VERSION
         },
-        instructions: Prompts::INSTRUCTIONS
+        instructions: [rule_sync_notice, Prompts::INSTRUCTIONS].compact.join("\n")
       })
+    end
+
+    # Runs before the reply so rule files are as fresh as possible when the AI reads them. The
+    # notice comes first because some clients cut long instructions short.
+    def rule_sync_notice
+      Timeout.timeout(RULE_SYNC_TIMEOUT) do
+        sync = RuleSync.new(@store)
+        results = sync.sync
+        results.each { |entry| @logger.info("Rule sync: #{RuleSync.describe(entry)}") }
+        sync.notice(results)
+      end
+    rescue StandardError => e
+      @logger.error("Rule sync failed: #{e.class}: #{e.message}")
+      "# Tesseract Rule Sync Notice\n- Tell the user: rule sync failed: #{e.message}\n"
+    end
+
+    # Asks the user through the client's own dialog, so an AI cannot approve on their behalf.
+    def ask_user(message)
+      question_id = "tesseract-ask-#{@question_count = @question_count.to_i + 1}"
+      send_raw({
+        jsonrpc: '2.0', id: question_id, method: 'elicitation/create',
+        params: {
+          message: message,
+          requestedSchema: {
+            type: 'object',
+            properties: {
+              decision: {
+                type: 'string', title: '是否允許？', enum: %w[approve deny],
+                enumNames: ['允許，之後自動更新', '不允許，之後不再詢問']
+              }
+            },
+            required: ['decision']
+          }
+        }
+      })
+
+      while (line = $stdin.gets)
+        reply = begin
+          JSON.parse(normalise_line(line))
+        rescue JSON::ParserError
+          nil
+        end
+        if reply.is_a?(Hash) && reply['id'] == question_id && !reply.key?('method')
+          return :cancel unless reply.dig('result', 'action') == 'accept'
+
+          return { 'approve' => :approve, 'deny' => :deny }.fetch(reply.dig('result', 'content', 'decision'), :cancel)
+        end
+        if reply.is_a?(Hash) && reply['method'] == 'ping' && reply['id']
+          send_response(reply['id'], {})
+        else
+          @queued_lines << line
+        end
+      end
+      :cancel
     end
 
     def uri_to_path(uri_str)
@@ -189,7 +256,8 @@ module Tesseract
       arguments = params['arguments'] || {}
       @logger.info("Executing tool: #{tool_name} with #{arguments.keys.join(', ')}")
 
-      result = Tools.handle_tool_call(@store, tool_name, arguments)
+      result = Tools.handle_tool_call(@store, tool_name, arguments,
+                                      confirm: @client_asks_user ? method(:ask_user) : nil)
       send_response(id, result)
     rescue StandardError => e
       @logger.error("Tool execution failed: #{e.message}")

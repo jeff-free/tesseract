@@ -3,6 +3,7 @@
 require 'json'
 require 'pathname'
 require 'fileutils'
+require_relative 'safe_file'
 
 module Tesseract
   class MCPInstaller
@@ -50,84 +51,6 @@ module Tesseract
       end
 
       results
-    end
-
-    # Symlinks _global/rule.md to ~/.tesseract_rule.md and configures native include directives
-    # in machine-level global AI rule files:
-    # - Google Antigravity: ~/.gemini/config/GEMINI.md -> @[tesseract_rule](/abs/path/.tesseract_rule.md)
-    # - Gemini CLI:         ~/.gemini/GEMINI.md        -> @~/.tesseract_rule.md
-    # - Claude Code:        ~/.claude/CLAUDE.md        -> @~/.tesseract_rule.md
-    def install_global_rules(store)
-      return [] unless store
-
-      store.ensure_root_exists!
-      global_rule = store.global_dir.join('rule.md')
-      return [] unless global_rule.file?
-
-      results = []
-
-      # 0. Symlink _global/rule.md -> ~/.tesseract_rule.md
-      tesseract_rule_link = Pathname.new(File.expand_path('~/.tesseract_rule.md'))
-      results << link_global_rule_file(global_rule, tesseract_rule_link, 'Tesseract Global Rule (~/.tesseract_rule.md)')
-
-      # 1. Google Antigravity Global Rule (~/.gemini/config/GEMINI.md)
-      if antigravity_detected?
-        gemini_config_root = Pathname.new(File.expand_path('~/.gemini/config'))
-        FileUtils.mkdir_p(gemini_config_root)
-        target = gemini_config_root.join('GEMINI.md')
-        include_line = "@[tesseract_rule](#{tesseract_rule_link})"
-        results << ensure_global_rule_include(target, include_line, 'Google Antigravity')
-      end
-
-      # 2. Gemini CLI Global Rule (~/.gemini/GEMINI.md)
-      if gemini_cli_detected?
-        gemini_root = Pathname.new(File.expand_path('~/.gemini'))
-        FileUtils.mkdir_p(gemini_root)
-        target = gemini_root.join('GEMINI.md')
-        include_line = '@~/.tesseract_rule.md'
-        results << ensure_global_rule_include(target, include_line, 'Gemini CLI')
-      end
-
-      # 3. Claude Code Global Rule (~/.claude/CLAUDE.md)
-      claude_root = Pathname.new(File.expand_path('~/.claude'))
-      if claude_root.exist?
-        target = claude_root.join('CLAUDE.md')
-        include_line = '@~/.tesseract_rule.md'
-        results << ensure_global_rule_include(target, include_line, 'Claude Code')
-      end
-
-      results
-    end
-
-    def link_global_rule_file(source_file, target_path, target_name)
-      target_path.unlink if target_path.symlink? || target_path.file?
-      File.symlink(source_file.to_s, target_path.to_s)
-      { target: target_name, path: target_path.to_s, source: source_file.to_s, success: true }
-    rescue StandardError => e
-      { target: target_name, path: target_path.to_s, error: e.message, success: false }
-    end
-
-    def ensure_global_rule_include(target_path, include_line, target_name)
-      # Migrate away from legacy direct symlink without modifying the symlink target
-      target_path.unlink if target_path.symlink?
-
-      existing = target_path.file? ? target_path.read(encoding: 'UTF-8') : ''
-      pattern = /^@(?:~\/\.tesseract_rule\.md|\[tesseract_rule\]\([^\)]+\))\s*$/
-
-      updated = if existing.include?(include_line)
-                  existing
-                elsif existing.match?(pattern)
-                  existing.sub(pattern, include_line)
-                elsif existing.strip.empty?
-                  "#{include_line}\n"
-                else
-                  "#{existing.rstrip}\n\n#{include_line}\n"
-                end
-
-      target_path.write(updated, encoding: 'UTF-8') unless target_path.file? && existing == updated
-      { target: target_name, path: target_path.to_s, include: include_line, success: true }
-    rescue StandardError => e
-      { target: target_name, path: target_path.to_s, error: e.message, success: false }
     end
 
     # Checks registration status across all AI tools
@@ -215,16 +138,7 @@ module Tesseract
       return nil unless gemini_cli_detected?
 
       path = Pathname.new(File.expand_path('~/.gemini/settings.json'))
-      FileUtils.mkdir_p(path.parent)
-      data = read_json_file(path: path)
-      data['mcpServers'] ||= {}
-      data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-      ensure_gemini_context_filenames!(data: data)
-
-      path.write("#{JSON.pretty_generate(data)}\n", encoding: 'UTF-8')
-      { name: 'Gemini CLI', path: path.to_s, success: true }
-    rescue StandardError => e
-      { name: 'Gemini CLI', path: path.to_s, error: e.message, success: false }
+      write_mcp_server(name: 'Gemini CLI', path: path) { |data| ensure_gemini_context_filenames!(data: data) }
     end
 
     def install_claude_desktop
@@ -267,26 +181,37 @@ module Tesseract
     def link_skills_into(store:, skills_dir:, target_name:)
       FileUtils.mkdir_p(skills_dir)
 
-      # Clean up legacy broken symlinks
+      # Clean up the link left by an older skill name
       legacy_hyperfold = skills_dir.join('hyperfold')
-      legacy_hyperfold.unlink if legacy_hyperfold.symlink?
+      legacy_hyperfold.unlink if vault_skill_link?(legacy_hyperfold)
 
-      results = []
-      store.list_skills.each do |skill|
-        target = skills_dir.join(skill[:name])
-        source_dir = Pathname.new(skill[:path]).parent
-
-        target.unlink if target.symlink? || target.file?
-        FileUtils.rm_rf(target) if target.directory? && !target.symlink?
-
-        begin
-          File.symlink(source_dir.to_s, target.to_s)
-          results << { target: target_name, skill: skill[:name], path: target.to_s, success: true }
-        rescue StandardError => e
-          results << { target: target_name, skill: skill[:name], error: e.message, success: false }
-        end
+      store.list_skills.map do |skill|
+        link_skill(skill: skill, skills_dir: skills_dir, target_name: target_name)
       end
-      results
+    end
+
+    # Never replaces a skill the user put there: only links that lead into a vault are ours.
+    def link_skill(skill:, skills_dir:, target_name:)
+      raise "不合法的 skill 名稱：#{skill[:name]}" unless File.basename(skill[:name]) == skill[:name] && !skill[:name].start_with?('.')
+
+      target = skills_dir.join(skill[:name])
+      source_dir = Pathname.new(skill[:path]).parent
+      result = { target: target_name, skill: skill[:name], path: target.to_s, success: true }
+      return result if target.symlink? && target.readlink.to_s == source_dir.to_s
+
+      if (target.exist? || target.symlink?) && !vault_skill_link?(target)
+        return result.merge(skipped: true, note: '已有您自己的同名 skill，未覆蓋')
+      end
+
+      target.unlink if target.symlink?
+      File.symlink(source_dir.to_s, target.to_s)
+      result
+    rescue StandardError => e
+      { target: target_name, skill: skill[:name], error: e.message, success: false }
+    end
+
+    def vault_skill_link?(path)
+      path.symlink? && path.readlink.to_s.include?('/_global/skills/')
     end
 
     def inspect_mcp_config(name:, path:)
@@ -304,39 +229,53 @@ module Tesseract
     end
 
     def write_mcp_server(name:, path:)
-      FileUtils.mkdir_p(path.parent)
-      data = read_json_file(path: path)
-      data['mcpServers'] ||= {}
-      data['mcpServers']['tesseract'] = { 'command' => @mcp_bin }
-      path.write("#{JSON.pretty_generate(data)}\n", encoding: 'UTF-8')
+      SafeFile.with_lock do
+        before = SafeFile.read(path)
+        data = parse_config(before, path: path)
+        unchanged = Marshal.load(Marshal.dump(data))
+        data['mcpServers'] ||= {}
+        raise "#{path} 的 mcpServers 格式不正確，未修改" unless data['mcpServers'].is_a?(Hash)
 
+        # Keep any extra settings (env, args…) the user added to the entry.
+        entry = data['mcpServers']['tesseract']
+        data['mcpServers']['tesseract'] = (entry.is_a?(Hash) ? entry : {}).merge('command' => @mcp_bin)
+        yield data if block_given?
+
+        SafeFile.write(path, "#{JSON.pretty_generate(data)}\n", expected: before) unless data == unchanged
+      end
       { name: name, path: path.to_s, success: true }
     rescue StandardError => e
       { name: name, path: path.to_s, error: e.message, success: false }
     end
 
     def read_json_file(path:)
-      return {} unless path.file?
+      parse_config(SafeFile.read(path), path: path)
+    end
 
-      content = path.read(encoding: 'UTF-8').strip
-      return {} if content.empty?
+    # Raises instead of falling back to {}: writing back an empty config would erase the
+    # user's other settings.
+    def parse_config(text, path:)
+      return {} if text.nil? || text.strip.empty?
+      if text.gsub(/"(?:\\.|[^"\\])*"/, '""').match?(%r{//|/\*})
+        raise "#{path} 含有註解，自動改寫會遺失註解，未修改，請手動加入設定"
+      end
 
-      JSON.parse(content)
-    rescue StandardError
-      {}
+      data = JSON.parse(text)
+      raise "#{path} 不是 JSON 物件，未修改" unless data.is_a?(Hash)
+
+      data
+    rescue JSON::ParserError
+      raise "#{path} 不是有效的 JSON，未修改，請先修正格式"
     end
 
     # Ensure Gemini CLI recognizes AGENTS.md alongside GEMINI.md so projects stay clean with a single AGENTS.md
     def ensure_gemini_context_filenames!(data:)
-      current = data['contextFileName']
-      case current
-      when nil
-        data['contextFileName'] = %w[GEMINI.md AGENTS.md]
-      when String
-        data['contextFileName'] = [current, 'AGENTS.md'].uniq
-      when Array
-        data['contextFileName'] = (current + ['AGENTS.md']).uniq
-      end
+      context = data['context'] ||= {}
+      raise 'settings.json 的 context 格式不正確，未修改' unless context.is_a?(Hash)
+
+      # contextFileName is the pre-0.3 name of this setting.
+      current = context['fileName'] || data['contextFileName'] || 'GEMINI.md'
+      context['fileName'] = (Array(current) + ['AGENTS.md']).uniq
     end
   end
 end

@@ -94,18 +94,14 @@ tesseract init
 
 **`tesseract init` 會自動完成：**
 1. 建立雲端知識庫：在 iCloud Drive 建立 `Tesseract/` 知識庫、`_global/index.md`、`rule.md` 與 `_global/skills/`。
-2. 連結全域規則（跨工具原生 `@include`）：
-   - 建立 `~/.tesseract_rule.md` 軟連結指向 `_global/rule.md`
-   - Google Antigravity：在 `~/.gemini/config/GEMINI.md` 插入 `@[tesseract_rule](/Users/<you>/.tesseract_rule.md)`
-   - Gemini CLI（偵測到時）：在 `~/.gemini/GEMINI.md` 插入 `@~/.tesseract_rule.md`
-   - Claude Code：在 `~/.claude/CLAUDE.md` 插入 `@~/.tesseract_rule.md`
+2. 檢查規則檔：列出要同步的本機規則檔，**每個檔案第一次寫入前都會先詢問**（詳見「規則同步」）。
 3. 派發雲端 AI Skills（如 `tesseract-hyperfold`）：
    - Google Antigravity：軟連結至 `~/.gemini/config/skills/<skill-name>`
    - Gemini CLI（偵測到時）：軟連結至 `~/.gemini/skills/<skill-name>`
    - Claude Code CLI：軟連結至 `~/.claude/skills/<skill-name>`
 4. 自動配置本機 AI Agent MCP 服務：
    - Google Antigravity（寫入 `~/.gemini/config/mcp_config.json`）
-   - Gemini CLI（寫入 `~/.gemini/settings.json`，並自動加入 `contextFileName: ["GEMINI.md", "AGENTS.md"]`）
+   - Gemini CLI（寫入 `~/.gemini/settings.json`，並在 `context.fileName` 加入 `AGENTS.md`）
    - Claude Code CLI（寫入 `~/.claude.json`）
    - Claude Desktop（寫入 `claude_desktop_config.json`）
    - Cursor（寫入 `~/.cursor/mcp.json`）
@@ -220,7 +216,7 @@ iCloud Drive/Tesseract/
   - Google Antigravity：透過 `~/.gemini/config/skills/<skill-name>` 軟連結即時取用。
   - Gemini CLI：透過 `~/.gemini/skills/<skill-name>` 軟連結即時取用。
   - Claude Code CLI：透過 `~/.claude/skills/<skill-name>` 軟連結即時取用。
-  - Cursor / Windsurf：透過 `tesseract sync-rules` 非破壞性注入指針遵行規範。
+  - Cursor / Windsurf：透過 `tesseract sync-rules cursor windsurf` 將專案規則同步至其規則檔。
 - **新增自訂技能**：
   只要在 `_global/skills/<skill_name>/SKILL.md` 建立技能，執行 `tesseract upgrade`（或 `tesseract config mcp install`）後即自動發布至所有本地 AI 工具。
 
@@ -258,20 +254,35 @@ tesseract link
 
 ---
 
-### 專案專屬規範與跨 AI 同步 (`rule.md` & `sync-rules`)
+### 規則同步 (`rule.md` → 各家 AI 的規則檔)
 
-每個專案都擁有獨立的 `tesseract/rule.md`，用來定義該專案的**知識庫強化方式、筆記格式或開發習慣**（例如 ADR 規範、Debug 踩坑記錄時機等）：
+規則的正本只有一份，放在知識庫；Tesseract 負責把它更新到每台電腦上各家 AI 會讀的檔案。
 
-1. **使用者主導**：直接在 `tesseract/rule.md` 用 Markdown 書寫規範（單一真實來源）。
-2. **跨 AI 安全同步**：
-   ```bash
-   tesseract sync-rules
-   ```
-   *（預設收斂至單一通用標準 `AGENTS.md`；亦可手動指定目標，如：`tesseract sync-rules agents claude cursor`）*
-   - 預設模式會在專案根目錄建立或更新 `AGENTS.md`（支援 Antigravity、Claude Code v2.1.277+、Gemini CLI 搭配 `contextFileName`、Cursor、Windsurf、Codex 等），並將既有 `CLAUDE.md` / `GEMINI.md` / `.cursorrules` / `.windsurfrules` 中的自訂規則自動遷移進 `AGENTS.md` 後清理冗餘檔案。
-   - 若處於多人協作專案而需保留獨立 `CLAUDE.md`，可改指定明確目標：`tesseract sync-rules agents claude`。
-   - **非破壞性更新**：以標記區塊（`<!-- tesseract-rule-start -->`）插入，100% 保留現有檔案中原本的 build、test 等指令。
-   - 所有的 AI Agent 進到該專案時，都會自然遵循 `tesseract/rule.md` 的專案規範！
+| 規則正本 | 本機檔案 | 讀取者 |
+| :--- | :--- | :--- |
+| `_global/rule.md` | `~/.claude/CLAUDE.md` | Claude Code |
+| `_global/rule.md` | `~/.gemini/GEMINI.md` | Antigravity、Gemini CLI |
+| `_global/rule.md` | `~/.codex/AGENTS.md` | Codex |
+| `<domain>/rule.md` | `<專案>/AGENTS.md` | 各家 AI |
+| `<domain>/rule.md` | `<專案>/CLAUDE.local.md`（不進 git） | Claude Code；專案已有 `CLAUDE.md`，或不想寫入 `AGENTS.md` 時使用 |
+
+**更新時機**：MCP 啟動時、透過 MCP 或 `tesseract save rule` 更新規則後，以及執行 `tesseract upgrade` 或 `tesseract sync-rules` 時。
+
+**保護原則**：
+- 每個檔案第一次寫入前都會詢問，同意後自動更新。決定只存在本機的 `~/.tesseract/rule-sync.json`。
+- 只更新 `<!-- tesseract-rule-start -->` 與 `<!-- tesseract-rule-end -->` 之間的內容，其他文字一字不動。
+- 區塊被手動修改過時會停下來提醒，不覆蓋。
+- 修改既有檔案前，先備份至 `~/.tesseract/backups/`（每個檔案保留最近 20 份）。
+- 有 git remote 的專案，`AGENTS.md` 會標示「團隊成員看得到」，且不包含在 `--approve all` 內。
+
+```bash
+tesseract sync-rules                                   # 更新已授權的檔案，並詢問尚未決定的檔案
+tesseract sync-rules --approve ~/.claude/CLAUDE.md     # 允許寫入，之後自動更新
+tesseract sync-rules --deny AGENTS.md                  # 不寫入，之後不再詢問
+tesseract sync-rules --overwrite AGENTS.md             # 以知識庫版本取代手動修改過的區塊
+```
+
+> AI 工具可能在 MCP 更新完成前就讀取了規則檔，因此其他裝置的改動有時要到下一個對話才會生效。
 
 ---
 
@@ -298,7 +309,7 @@ tesseract search "#architecture"
 
 ### 版本升級與本機設定遷移
 
-拉取最新版本後，執行單一指令即可安全升級本機所有 AI 工具的 MCP、全域規則（`@include`）與雲端 Skills 設定：
+拉取最新版本後，執行單一指令即可安全升級本機所有 AI 工具的 MCP、規則檔與雲端 Skills 設定（完成後請重新開啟 AI 工具）：
 
 ```bash
 git pull
@@ -351,7 +362,7 @@ Tesseract MCP Server 內建以下標準工具，AI Agent 會在對話與認知�
 | `tesseract_list_topics` | 列出當前專案或全域的所有知識主題 | `{"domain": "auto"}` |
 | `tesseract_get_domain_status` | 取得當前知識庫狀態與活動 Domain | `{}` |
 | `tesseract_create_domain` | 動態建立新的知識 Domain | `{"domain": "payment-service", "description": "金流微服務"}` |
-| `tesseract_sync_project_rules` | 同步專案各 AI 設定檔（CLAUDE.md、.cursorrules 等）指向 `tesseract/rule.md` | `{"targets": ["claude", "cursor"]}` |
+| `tesseract_sync_project_rules` | 將知識庫規則同步至本機規則檔，並記錄使用者的授權 | `{"action": "approve", "paths": ["/path/to/AGENTS.md"]}` |
 | `tesseract_hyperfold` | 超維摺疊：原子化提煉習慣至 `rule.md`、更新筆記雙向鏈結與 `index.md` | `{"topic": "auth", "rule": "偏好 Redis 權杖桶", "backlinks": ["[[gateway]]"]}` |
 
 ---

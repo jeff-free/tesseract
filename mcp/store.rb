@@ -391,7 +391,17 @@ module Tesseract
       rule_file = domain_dir.join('rule.md')
       return if rule_file.exist?
 
-      content = <<~MARKDOWN
+      rule_file.write(default_rule_content(domain_name), encoding: 'UTF-8')
+    end
+
+    # True when a rule.md still holds nothing but the generated template.
+    def default_rule?(text)
+      body = ->(content) { content.lines.drop(1).join.strip }
+      body.call(text.lstrip) == body.call(default_rule_content('any'))
+    end
+
+    def default_rule_content(domain_name)
+      <<~MARKDOWN
         # #{domain_name} 專案 AI 規範與知識庫指南
 
         #rules #guidelines
@@ -408,8 +418,6 @@ module Tesseract
         - 測試指令：
         - 建置指令：
       MARKDOWN
-
-      rule_file.write(content, encoding: 'UTF-8')
     end
 
     def append_rule(rule_text, domain: 'auto', category: '提煉偏好與習慣 (Hyperfold)')
